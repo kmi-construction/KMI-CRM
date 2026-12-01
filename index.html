@@ -5048,6 +5048,7 @@ var _sbInitKey        = null;
 // someone types a password and clicks. That is deliberate — verifying on page
 // load would still lose to the scanners that run headless browsers.
 var _kmiRecoveryHash = null;
+var _kmiRecoveryInvite = false;   // USERPROV1: link carried &kmi=invite
 
 function _kmiReadRecoveryLink() {
   try {
@@ -5057,6 +5058,7 @@ function _kmiReadRecoveryLink() {
     var th = p.get('token_hash');
     if (!th) return null;
     if (String(p.get('type') || '') !== 'recovery') return null;
+    _kmiRecoveryInvite = (String(p.get('kmi') || '') === 'invite');   // USERPROV1
     return th;
   } catch(e) { return null; }
 }
@@ -5594,6 +5596,9 @@ async function forgotPassword() {
   // write a legacy temp password from the login screen, where nobody is signed
   // in; after M2 anon has no write grants, so the email carried a password that
   // never reached the database. An Admin issues one instead (Users → Reset pw).
+  // USERPROV1: tell the Admins so they can click "Send invite". The server
+  // re-checks everything, rate-limits, and always answers the same way.
+  try { await kmiUserProvision({ mode: 'forgot_notify', email: email }); } catch(e) {}
   alert(generic);
 }
 
@@ -5763,8 +5768,12 @@ async function sendWelcomeEmail(u, tempPw) {
 
 function showRecoveryResetModal(msg) {
   showModal(
-    '<div class="mt">Set a new password</div>' +
-    '<div class="msb">Choose a new password for your KMI account. This link works once.</div>' +
+    // USERPROV1: invite links get welcome wording; same form either way.
+    (_kmiRecoveryInvite
+      ? '<div class="mt">Welcome to KMI.Build</div>' +
+        '<div class="msb">Choose a password to finish setting up your account. This link works once.</div>'
+      : '<div class="mt">Set a new password</div>' +
+        '<div class="msb">Choose a new password for your KMI account. This link works once.</div>') +
     '<div class="fg">' +
       '<div class="fgr full"><label>New password *</label><input id="rcv-new" type="password" autocomplete="new-password" placeholder="At least 8 characters"></div>' +
       '<div class="fgr full"><label>Confirm new password *</label><input id="rcv-conf" type="password" autocomplete="new-password" placeholder="Re-enter password" onkeydown="if(event.key===\'Enter\')submitRecoveryReset()"></div>' +
@@ -38167,7 +38176,10 @@ function filterUsers() {
       '<td style="font-size:12px;color:#888">' + assigned + ' opportunit' + (assigned===1?'y':'ies') + '</td>' +
       '<td><div style="display:flex;gap:4px;flex-wrap:wrap">' +
         '<button class="btn btn-sm" onclick="showEditUser(' + u.id + ')">Edit</button>' +
-        '<button class="btn btn-sm" onclick="adminSendTempPassword(' + u.id + ')" title="Generate & send a new temporary password">Reset pw</button>' +
+        // USERPROV1: no auth account yet -> Send invite; otherwise a set-password link.
+        '<button class="btn btn-sm" onclick="adminSendInvite(' + u.id + ')" title="' +
+          (u.authUserId ? 'Email a link to set a new password' : 'Create their sign-in account and email a set-password link') + '">' +
+          (u.authUserId ? 'Reset pw' : 'Send invite') + '</button>' +
         '<button class="btn btn-sm" style="color:#A32D2D" onclick="deleteUser(' + u.id + ')">Delete</button>' +
       '</div></td></tr>';
   }).join('') : '<tr><td colspan="6" style="text-align:center;padding:30px;color:#888">No users yet \u2014 <a href="#" onclick="showAddUser();return false" style="color:var(--kmi)">add your first user</a></td></tr>';
@@ -38275,12 +38287,13 @@ async function saveUser() {
   } else {
     // NEW USER — generate a temp password and seed auth fields BEFORE pushing,
     // so the welcome email can deliver something the user can sign in with.
-    var tempPw = generateTempPassword();   // PFC1: hash set server-side below
-    data.mustResetPassword  = true;
+    // USERPROV1: no legacy temp password. user-provision creates the auth
+    // account and emails a set-password link once the row is on the server.
+    data.mustResetPassword  = false;
     data.status             = 'active';
     data.id                 = Date.now();
     db.users.push(data);
-    welcomeContext = { user: data, tempPw: tempPw };
+    welcomeContext = { user: data };   // USERPROV1
   }
   // Reset the staged signature so next form open starts clean.
   _pendingSignatureImage = undefined;
@@ -38303,15 +38316,13 @@ async function saveUser() {
     // PFC1: the hash can only be set once the row exists, so push users now
     // instead of waiting for the debounced sync, then set it server-side.
     var _pr = await kmiPushTableRows('users');
-    var _sp = (_pr && !_pr.error)
-      ? await kmiSetLegacyPassword(welcomeContext.user.id, welcomeContext.tempPw, true)
-      : { ok:false, reason: (_pr && _pr.error && _pr.error.message) || 'could not save the user to the server' };
-    if (!_sp.ok) {
-      alert('The user was saved, but their temporary password could not be set (' + _sp.reason + ').\n\n' +
-            'No welcome email was sent. Use "Reset pw" on the Users page once you are back online.');
+    if (!_pr || _pr.error) {
+      alert('The user was saved, but could not be sent to the server (' +
+            ((_pr && _pr.error && _pr.error.message) || 'offline') + ').\n\n' +
+            'No invite was sent. Use "Send invite" on the Users page once you are back online.');
       return;
     }
-    await sendWelcomeEmail(welcomeContext.user, welcomeContext.tempPw);
+    await kmiSendInvite(welcomeContext.user, true);   // USERPROV1
   }
 }
 // ── Signature image upload helpers ──────────────────────────────
@@ -38383,24 +38394,105 @@ function deleteUser(id) {
   db.opportunities.forEach(function(o){ if(o.estimatorId===id) o.estimatorId=null; });
   saveDB(); renderUsers();
 }
-async function adminSendTempPassword(id) {
-  if (!requireFull('users', 'reset passwords')) return;
-  var u = db.users.find(function(x){ return x.id === id; }); if (!u) return;
-  if (!confirm('Generate a new temporary password for ' + u.firstName + ' ' + u.lastName + '?\n\nTheir existing password will stop working immediately.')) return;
-  // PFC1: a legacy temp password cannot sign in a user who already has a
-  // Supabase Auth account — the login dead-ends on "needs a password reset".
-  if (u.authUserId) {
-    alert(u.firstName + ' already signs in with the new system, so a temporary password will not work for them.\n\n' +
-          'Ask them to use "Forgot password?" on the sign-in screen.');
-    return;
+// ── USERPROV1: sign-in invites ───────────────────────────────────────────
+// Every path that used to hand out a legacy temp password now goes through the
+// user-provision Edge Function: it creates/links the Supabase Auth account and
+// emails a one-time set-password link via Resend.
+async function kmiUserProvision(payload) {
+  var creds = getSBCreds();
+  if ((!creds || !creds.url || !creds.key) && DEFAULT_SB_URL && DEFAULT_SB_KEY) {
+    creds = { url: DEFAULT_SB_URL, key: DEFAULT_SB_KEY };
   }
-  var pw = generateTempPassword();
-  var sp = await kmiSetLegacyPassword(u.id, pw, true);
-  if (!sp.ok) { alert('Could not set a temporary password (' + sp.reason + '). Nothing was emailed.'); return; }
-  u.mustResetPassword = true;
-  u.status = u.status || 'active';
-  saveDB();
-  await sendTempPasswordEmail(u, pw, 'Temporary password');
+  if (!creds || !creds.url || !creds.key) return { ok: false, error: 'Supabase not configured' };
+  try {
+    var resp = await fetch(normalizeSBUrl(creds.url) + '/functions/v1/user-provision', {
+      method: 'POST',
+      headers: {
+        'Content-Type':  'application/json',
+        'apikey':        creds.key,
+        'Authorization': 'Bearer ' + kmiAuthToken(creds.key)
+      },
+      body: JSON.stringify(payload)
+    });
+    var data = {};
+    try { data = await resp.json(); } catch(_) {}
+    if (resp.ok && data && data.ok) return data;
+    return { ok: false, error: (data && data.error) || ('HTTP ' + resp.status) };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || 'Could not reach the server' };
+  }
+}
+
+var _kmiInviteLink = '';
+async function kmiSendInvite(u, isNew) {
+  var name = ((u.firstName || '') + ' ' + (u.lastName || '')).trim() || u.email;
+  showModal(
+    '<div class="mt">Sending invite…</div>' +
+    '<div class="msb">Setting up sign-in for <strong>' + _vendorEsc(u.email) + '</strong></div>'
+  );
+  var r = await kmiUserProvision({
+    mode: 'invite',
+    kmi_user_id: String(u.id),
+    site_url: window.location.origin + window.location.pathname
+  });
+  if (!r.ok) {
+    showModal(
+      '<button class="xbtn" onclick="closeModal()">&#215;</button>' +
+      '<div class="mt" style="color:#7A2E2E">Invite not sent</div>' +
+      '<div class="msb">' + (isNew ? 'The user was saved, but their' : 'The') + ' sign-in invite for <strong>' + _vendorEsc(name) +
+        '</strong> could not be created.</div>' +
+      '<div style="background:#FBE9E9;border:1px solid #E8B8B8;border-radius:7px;padding:11px 13px;margin-bottom:14px;font-size:12px;color:#7A2E2E;line-height:1.5">' +
+        '<strong>Error:</strong> ' + _vendorEsc(r.error || 'Unknown error') + '<br>Try "Send invite" on the Users page again.</div>' +
+      '<div class="mf"><button class="btn btn-p" onclick="closeModal()">Done</button></div>'
+    );
+    return false;
+  }
+  if (r.auth_user_id && !u.authUserId) {
+    u.authUserId = r.auth_user_id;
+    saveDB();
+  }
+  if (typeof renderUsers === 'function') { try { renderUsers(); } catch (_) {} }
+
+  if (r.link) {
+    // Email failed: hand the Admin the link to deliver another way.
+    _kmiInviteLink = r.link;
+    showModal(
+      '<button class="xbtn" onclick="closeModal()">&#215;</button>' +
+      '<div class="mt" style="color:#7A2E2E">Email not sent</div>' +
+      '<div class="msb">' + _vendorEsc(name) + '’s sign-in account is ready, but the email to <strong>' + _vendorEsc(u.email) +
+        '</strong> failed' + (r.email_error ? ' (' + _vendorEsc(r.email_error) + ')' : '') + '.</div>' +
+      '<div style="background:#F5F5F3;border-radius:8px;padding:16px">' +
+        '<div style="font-size:10px;color:#888;text-transform:uppercase;letter-spacing:.7px;margin-bottom:8px">Set-password link for ' + _vendorEsc(name) + '</div>' +
+        '<div style="display:flex;align-items:center;gap:10px">' +
+          '<code style="font-size:11px;background:#fff;padding:9px 12px;border:1px solid #ddd;border-radius:6px;flex:1;word-break:break-all">' + _vendorEsc(r.link) + '</code>' +
+          '<button class="btn btn-sm" onclick="navigator.clipboard.writeText(_kmiInviteLink).then(function(){this.textContent=\'✓ Copied\';}.bind(this))">Copy</button>' +
+        '</div>' +
+        '<div style="font-size:11px;color:#888;margin-top:11px">Send it by text or Teams. It works once; if it expires they can use “Forgot password?”.</div>' +
+      '</div>' +
+      '<div class="mf"><button class="btn btn-p" onclick="closeModal()">Done</button></div>'
+    );
+    return true;
+  }
+
+  closeModal();
+  var what = r.kind === 'welcome' ? 'Invite' : 'Set-password link';
+  showToast(r.test_mode
+    ? 'Test mode: ' + what.toLowerCase() + ' redirected (would have gone to ' + name + ')'
+    : what + ' sent to ' + name, 'success');
+  return true;
+}
+
+async function adminSendInvite(id) {
+  if (!requireFull('users', 'send sign-in invites')) return;
+  var u = db.users.find(function(x){ return String(x.id) === String(id); }); if (!u) return;
+  var name = ((u.firstName || '') + ' ' + (u.lastName || '')).trim() || u.email;
+  if (u.status === 'inactive') { alert(name + ' is inactive. Reactivate them before sending an invite.'); return; }
+  var msg = u.authUserId
+    ? 'Email ' + name + ' a link to set a new password?\n\nTheir current password keeps working until they use the link.'
+    : 'Send ' + name + ' a sign-in invite?\n\nThis creates their sign-in account and emails a link to set their password. ' +
+      'Any temporary password they were given before will stop working.';
+  if (!confirm(msg)) return;
+  await kmiSendInvite(u, false);
 }
 
 // ── PROJECTS ────────────────────────────────────────────────────
@@ -67863,7 +67955,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-01-APREREAD1';
+var KMI_BUILD = '2026-12-01-USERPROV1';
 
 var _kmiSessionId = (function(){
   try {
