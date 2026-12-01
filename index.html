@@ -51742,6 +51742,7 @@ function renderApInbox(){
   var filtered = _apInboxVisible();
   var totSum = filtered.reduce(function(t,i){return t+(Number(i.total)||0);},0);
   var totLine = '<div style="padding:10px 13px;border-bottom:1px solid #eef0f4;font-size:12px;color:#666">'+filtered.length+' invoice'+(filtered.length===1?'':'s')+' &middot; <strong style="color:var(--kmi);font-size:13px">'+apMoney(totSum)+'</strong> total</div>';
+  totLine = _apRereadBarHtml() + totLine;   // APREREAD1
   if (!filtered.length){
     el.innerHTML = totLine + '<div style="padding:26px;text-align:center;color:#999;font-size:13px">No invoices match this filter.</div>';
     return;
@@ -51749,7 +51750,7 @@ function renderApInbox(){
   var rows = filtered.map(function(i){
     var voided = _apIsVoided(i);
     var coded = String(i.status||'received') !== 'received';
-    var rf = (i.readFailed || (i.extractedJson && i.extractedJson._readFailed)) && !coded && !voided;
+    var rf = (i.readFailed || (i.extractedJson && i.extractedJson._readFailed) || _apNeedsFullRead(i) /* APREREAD1 */) && !coded && !voided;
     var dup = voided ? ' style="background:#fafafc;color:#999;cursor:default"'
                      : ((i.isDuplicate && !coded) ? ' style="background:#fdf6f6;cursor:pointer"' : ' style="cursor:pointer"');
     var stCell = rf ? '<span style="display:inline-block;padding:2px 9px;border-radius:11px;font-size:11px;font-weight:600;background:#fff1d6;color:#9A6A00">Read failed</span>'
@@ -52189,6 +52190,125 @@ async function apPushInvoice(rec){
   catch(e){ console.warn('ap_invoices exception:',e); }
 }
 
+// ── Full re-read from the stored PDF (APREREAD1) ────────────────────────
+// For invoices whose original read failed (e.g. the 11/30/2026 model
+// retirement): emailed ones land with extracted_json NULL, uploads with
+// _readFailed. Re-reads the PDF already in Storage and fills ONLY blank header
+// fields, then runs the same vendor match, coding suggestion, duplicate check,
+// credit ruling and rental-period save as an upload. Only untouched
+// 'received' invoices qualify, and the server row is checked first so an
+// invoice coded, voided or read in another session is never overwritten.
+var _apRereadBusy = false;
+function _apNeedsFullRead(i){
+  if(!i || i.voidedAt || !i.pdfPath) return false;
+  if(String(i.status||'received')!=='received') return false;
+  return !i.extractedJson || !!i.readFailed || !!i.extractedJson._readFailed;
+}
+function _apRereadBarHtml(){
+  if(!hasFull('ap-invoices')) return '';
+  var n = _apLive().filter(_apNeedsFullRead).length;
+  if(!n) return '';
+  return '<div style="padding:9px 13px;border-bottom:1px solid #efd9a8;background:#fff8e6;font-size:12px;color:#6b5320;display:flex;justify-content:space-between;align-items:center;gap:10px">'+
+    '<span><strong>'+n+'</strong> invoice'+(n===1?'':'s')+' couldn\u2019t be read when '+(n===1?'it':'they')+' came in.</span>'+
+    '<button class="btn btn-sm" onclick="apRereadFailed()"'+(_apRereadBusy?' disabled':'')+'>Re-read '+n+'</button></div>';
+}
+async function _apReadStored(id){
+  var fn = _rrFnUrl();
+  if(!fn) throw new Error('Supabase not configured');
+  var resp = await fetch(fn.url, { method:'POST',
+    headers:{ 'Content-Type':'application/json', 'apikey':fn.key, 'Authorization':'Bearer '+kmiAuthToken(fn.key) },
+    body: JSON.stringify({ read_stored_invoice_id: String(id) }) });
+  var data = await resp.json().catch(function(){ return null; });
+  if(!resp.ok || !data || !data.ok){
+    throw new Error((data && data.error) ? (String(data.error)+(data.detail ? ' \u2014 '+String(data.detail).slice(0,160) : '')) : ('reader returned status '+resp.status));
+  }
+  return data.data || {};
+}
+// Returns 'updated' or 'skipped'; throws when the read or save fails.
+async function _apRereadOne(i){
+  if(!_apNeedsFullRead(i)) return 'skipped';
+  if(!supabaseClient) throw new Error('not connected to the database');
+  var q = await supabaseClient.from('kmi_ap_invoices').select('status,voided_at,extracted_json').eq('id', String(i.id)).maybeSingle();
+  if(q && q.error) throw new Error('could not check the invoice: '+q.error.message);
+  if(q && q.data){
+    var sx = q.data.extracted_json;
+    if(q.data.voided_at || String(q.data.status||'received')!=='received' || (sx && !sx._readFailed)) return 'skipped';
+  }
+  var ex = await _apReadStored(i.id);
+  function blank(v){ return v==null || String(v).trim()===''; }
+  if(blank(i.vendorName)) i.vendorName = ex.vendor_name || '';
+  if(!i.vendorId && !i.foundationVendorNo){
+    var rv = apResolveVendor(i.vendorName);
+    i.vendorId = rv.vendorId; i.foundationVendorNo = rv.foundationVendorNo || ''; i.foundationVendorName = rv.foundationVendorName || '';
+  }
+  [['invoiceNo','invoice_no'],['invoiceDate','invoice_date'],['dueDate','due_date'],['terms','terms'],['poNo','po_no'],['jobNo','job_no']].forEach(function(p){
+    if(blank(i[p[0]])) i[p[0]] = ex[p[1]] || '';
+  });
+  [['subtotal','subtotal'],['salesTax','sales_tax'],['freight','freight'],['total','total']].forEach(function(p){
+    if(!(Number(i[p[0]])||0)) i[p[0]] = Number(ex[p[1]]) || 0;
+  });
+  if(!i.suggestedCostCode && !i.suggestedGlNo){
+    var sug = apSuggestCoding(i.vendorId);
+    i.distType = sug.distType; i.suggestedCostCode = sug.costCode; i.suggestedCostClass = sug.costClass; i.suggestedGlNo = sug.glNo;
+  }
+  i.extractedJson = ex; i.readFailed = false;
+  if(ex.multiple_invoices_detected) i.multiInvoiceFlag = true;
+  // The first credit ruling had nothing to read from, so rule again now.
+  // A credit already set (by hand or from the file name) is kept.
+  if(!i.isCredit && _apDetectCredit(ex, i.sourceFile||'')) i.isCredit = true;
+  else if(i.isCredit==null) i.isCredit = false;
+  if(i.isCredit) _apApplyCreditSign(i, true);
+  if(!i.isDuplicate){ var dupId = apDupOf(i); if(dupId){ i.isDuplicate = true; i.dupOf = dupId; } }
+  i.updatedAt = new Date().toISOString();
+  var w = await supabaseClient.from('kmi_ap_invoices').upsert(toSBApInvoice(i));
+  if(w && w.error) throw new Error('save failed: '+w.error.message);
+  apLog(i.id, 'reread', 'Re-read from stored PDF'+(i.isDuplicate?' \u2014 flagged duplicate':''));
+  if(i.rentalPeriodSource !== 'ap_entered') await _apRpSaveFromExtract(i, ex, false);
+  return 'updated';
+}
+async function apRereadFailed(){
+  if(!requireFull('ap-invoices','re-read AP invoices')) return;
+  if(_apRereadBusy){ alert('A re-read is already running.'); return; }
+  var list = _apLive().filter(_apNeedsFullRead);
+  if(!list.length){ apSetBanner('info','No unread invoices to re-read.'); return; }
+  if(!confirm('Re-read '+list.length+' invoice'+(list.length===1?'':'s')+' from the stored PDFs?\n\nOnly blank fields are filled in \u2014 nothing anyone has typed is changed. Takes about 10\u201330 seconds per invoice, three at a time. Keep this page open until it finishes.')) return;
+  _apRereadBusy = true;
+  var done = 0, ok = 0, skip = 0, fail = [], idx = 0;
+  apSetBanner('info','Re-reading invoices\u2026 0 of '+list.length+' done. Keep this page open.');
+  async function worker(){
+    while(idx < list.length){
+      var i = list[idx++];
+      try { if((await _apRereadOne(i))==='updated') ok++; else skip++; }
+      catch(e){ fail.push((i.sourceFile||i.id)+': '+(e && e.message ? e.message : String(e))); }
+      done++;
+      apSetBanner('info','Re-reading invoices\u2026 '+done+' of '+list.length+' done. Keep this page open.');
+    }
+  }
+  try { await Promise.all([worker(), worker(), worker()]); }
+  finally { _apRereadBusy = false; saveDB(); renderApInbox(); }
+  var msg = ok+' invoice'+(ok===1?'':'s')+' re-read'+
+    (skip ? (', '+skip+' skipped (already coded or read in another session)') : '')+
+    (fail.length ? (', '+fail.length+' still couldn\u2019t be read:<br>'+fail.map(apEsc).join('<br>')) : '.');
+  apSetBanner(fail.length ? 'error' : 'success', msg);
+}
+async function apRereadThis(){
+  if(!requireFull('ap-invoices','re-read AP invoices')) return;
+  var i = (db.apInvoices||[]).find(function(x){ return String(x.id)===String(_apCodeId); });
+  if(!i) return;
+  if(_apRereadBusy){ alert('A re-read is already running.'); return; }
+  if(!confirm('Re-read this invoice from its stored PDF?\n\nBlank fields are filled in. Anything not yet saved on this screen will be lost.')) return;
+  _apRereadBusy = true;
+  apSetBanner('info','Re-reading the invoice\u2026 (10\u201330s)');
+  try {
+    var r = await _apRereadOne(i);
+    saveDB();
+    apOpenCode(i.id);
+    apSetBanner(r==='updated' ? 'success' : 'info', r==='updated' ? 'Invoice re-read from the PDF.' : 'Skipped \u2014 this invoice was already coded or read in another session. Reload to see the latest.');
+  } catch(e){
+    apSetBanner('error','Re-read failed: '+apEsc(e && e.message ? e.message : String(e)));
+  } finally { _apRereadBusy = false; }
+}
+
 function apOpenDetail(id){
   var i = (db.apInvoices||[]).find(function(x){return String(x.id)===String(id);});
   if(!i) return;
@@ -52502,8 +52622,10 @@ function apRenderCode(){
   if(String(i.status)==='rejected' && i.decisionNote){
     warn += '<div style="background:#fde4e4;border:1px solid #f3c9c9;border-left:3px solid #b23636;border-radius:7px;padding:10px 12px;font-size:12px;color:#8a2a2a;margin-bottom:12px"><strong>Rejected'+(i.approvedBy?(' by '+apEsc(apApproverName(i.approvedBy))):'')+':</strong> '+apEsc(i.decisionNote)+'<br><span style="color:#a05050">Recode as needed and re-submit to send it back for approval.</span></div>';
   }
-  if(i.readFailed || (i.extractedJson && i.extractedJson._readFailed)){
-    warn += '<div style="background:#fff4dd;border:1px solid #efd9a8;border-left:3px solid #C8A84B;border-radius:7px;padding:10px 12px;font-size:12px;color:#6b5320;margin-bottom:12px">The reader couldn\u2019t read this PDF'+((i.extractedJson&&i.extractedJson._readError)?(' ('+apEsc(i.extractedJson._readError)+')'):'')+'. Enter the vendor, header, and coding by hand below \u2014 or delete it from the inbox and re-upload to try the reader again.</div>';
+  if(i.readFailed || (i.extractedJson && i.extractedJson._readFailed) || _apNeedsFullRead(i) /* APREREAD1 */){
+    var _canRr = _apNeedsFullRead(i) && hasFull('ap-invoices');
+    warn += '<div style="background:#fff4dd;border:1px solid #efd9a8;border-left:3px solid #C8A84B;border-radius:7px;padding:10px 12px;font-size:12px;color:#6b5320;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:10px"><span>The reader couldn\u2019t read this PDF'+((i.extractedJson&&i.extractedJson._readError)?(' ('+apEsc(i.extractedJson._readError)+')'):'')+'. '+(_canRr ? 'Re-read it from the stored PDF, or enter the vendor, header, and coding by hand below.' : 'Enter the vendor, header, and coding by hand below.')+'</span>'+
+      (_canRr ? '<button class="btn btn-sm" onclick="apRereadThis()">Re-read from PDF</button>' : '')+'</div>';
   }
   if(i.isDuplicate && !d.dupDismissed){
     warn += '<div style="background:#fdeaea;border:1px solid #f3c9c9;border-left:3px solid #d65b5b;border-radius:7px;padding:10px 12px;font-size:12px;color:#9a3030;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:10px">'+
@@ -67741,7 +67863,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-01-MODEL55';
+var KMI_BUILD = '2026-12-01-APREREAD1';
 
 var _kmiSessionId = (function(){
   try {
