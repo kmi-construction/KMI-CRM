@@ -67955,7 +67955,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-01-USERPROV1';
+var KMI_BUILD = '2026-12-02-SETSYNC1';
 
 var _kmiSessionId = (function(){
   try {
@@ -69920,6 +69920,102 @@ function _tblBaselineAll() {
   } catch (e) { /* non-fatal — worst case everything reads dirty */ }
 }
 
+// -- SETSYNC1: per-key settings sync ---------------------------------------
+// Settings (labor rate sets, crews, templates...) used to be upserted IN FULL
+// on every push from every session, and only re-read on a full load. A tab
+// open since before an edit then pushed its stale copy over the new one the
+// next time it saved anything (PCC rates "not saving"). Now:
+//   - each synced key has a baseline hash (set on pull / clean push)
+//   - push sends only keys changed since that baseline; a key with no
+//     baseline (settings never loaded this session) is never pushed
+//   - pull / refresh keep a locally-changed, not-yet-pushed key
+//   - the delta pull refreshes settings so open tabs stay current
+var SETTINGS_SYNC_KEYS = ['stdClar','projClar','exclusions','costTmpls','laborRateSets',
+  'materialTemplates','crewTemplates','companyTypes','projectTypes','projectRoles',
+  'vendorTypes','clarGroups','budgetEquipmentSplit','budgetQtyConversions',
+  'budgetAutoRoutes','bprCostCodeMap','bprProdItemMap'];
+var SETTINGS_EMPTY_ARRAY = { materialTemplates:1, crewTemplates:1, bprCostCodeMap:1, bprProdItemMap:1 };
+var _setHash = {};
+var _setLastRefresh = 0, _setBusy = false;
+
+function _setNorm(k, v) {
+  if ((v === undefined || v === null) && SETTINGS_EMPTY_ARRAY[k]) return [];
+  return v === undefined ? null : v;
+}
+function _setHashOf(k, v) {
+  try { return _cheapHash(JSON.stringify(_setNorm(k, v))); }
+  catch (e) { return null; }
+}
+function _setSnap(k) { return _setHashOf(k, db[k]); }
+function _setHas(k) { return Object.prototype.hasOwnProperty.call(_setHash, k); }
+// Changed locally since the last pull/push? No baseline -> false (never push
+// a copy that was never loaded from the server - that is the clobber).
+function _setDirty(k, h) {
+  if (!_setHas(k)) return false;
+  if (h === null || h === undefined) return true;
+  return _setHash[k] !== h;
+}
+
+// Full pull: apply server settings rows, keeping unpushed local edits.
+function _setApplyPulled(res, allowedKeys) {
+  if (!res || res.error) {
+    console.warn('[settings] load failed - settings will not push this session:', res && res.error && res.error.message);
+    return;
+  }
+  var server = {};
+  (res.data || []).forEach(function(row){ server[row.key] = row; });
+  // Non-synced keys (legacy laborRates, truckingPin): as before.
+  (allowedKeys || []).forEach(function(k){
+    if (SETTINGS_SYNC_KEYS.indexOf(k) !== -1) return;
+    if (server[k]) db[k] = server[k].value;
+  });
+  SETTINGS_SYNC_KEYS.forEach(function(k){
+    if (_setHas(k) && _setDirty(k, _setSnap(k))) {
+      console.info('[settings] ' + k + ': unsaved local change kept (pushes next)');
+      return;
+    }
+    if (server[k]) db[k] = server[k].value;
+    var h = _setSnap(k);
+    if (h !== null) _setHash[k] = h;
+  });
+}
+
+// Delta refresh: pick up settings other sessions saved.
+async function kmiSettingsRefresh(reason) {
+  if (!supabaseClient || _syncing || _setBusy) return;
+  if (!Object.keys(_setHash).length) return;           // no full load yet
+  if (reason !== 'wake' && reason !== 'online' && Date.now() - _setLastRefresh < 120000) return;
+  _setBusy = true; _syncing = true; _setLastRefresh = Date.now();
+  var changed = [];
+  try {
+    var r = await supabaseClient.from('kmi_settings').select('key,value').in('key', SETTINGS_SYNC_KEYS);
+    if (r.error) { console.warn('[settings] refresh: ' + r.error.message); return; }
+    (r.data || []).forEach(function(row){
+      var k = row.key;
+      if (!_setHas(k)) return;
+      var cur = _setSnap(k);
+      if (cur !== _setHash[k]) return;                  // unsaved local change - it pushes next
+      var h = _setHashOf(k, row.value);
+      if (h === null || h === cur) return;
+      db[k] = row.value;
+      _setHash[k] = _setSnap(k);
+      changed.push(k);
+    });
+  } catch (x) {
+    console.warn('[settings] refresh:', (x && x.message) || x);
+  } finally {
+    _syncing = false; _setBusy = false;
+    _kmiRequeuePush();
+  }
+  if (!changed.length) return;
+  console.info('[settings] refreshed from server: ' + changed.join(', '));
+  try { if (typeof _origSaveDB === 'function') _origSaveDB(); } catch (x) {}   // local cache only, no push
+  try {
+    var pg = document.querySelector('.pg.active');
+    if (pg && pg.id === 'pg-templates' && typeof renderTemplates === 'function') renderTemplates();
+  } catch (x) { console.warn('[settings] re-render:', x); }
+}
+
 // ── RD1: Row-level diff sync ─────────────────────────────────────────
 // _tblDirty() above is TABLE granularity: change one row in a 500-row table
 // and all 500 push, including the 499 this tab read hours ago. That is the
@@ -70375,6 +70471,7 @@ async function kmiDeltaPull(reason) {
       try { e.refresh(); } catch (x) { console.warn('[delta] refresh ' + e.k + ':', x); }
     });
   }
+  kmiSettingsRefresh(reason);   // SETSYNC1
 }
 
 function kmiDeltaReport() {
@@ -70888,28 +70985,20 @@ async function pushToSupabase() {
       }
     }
     if (errs.length === _actErrs && _actSnap !== null) _tblHash.activity = _actSnap;   // RD1
-    // Settings
-    var settingsRows = [
-      {key:'stdClar',      value:db.stdClar},
-      {key:'projClar',     value:db.projClar},
-      {key:'exclusions',   value:db.exclusions},
-      {key:'costTmpls',    value:db.costTmpls},
-      {key:'laborRateSets',value:db.laborRateSets},
-      {key:'materialTemplates', value:db.materialTemplates || []},
-      {key:'crewTemplates', value:db.crewTemplates || []},
-      {key:'companyTypes', value:db.companyTypes},
-      {key:'projectTypes', value:db.projectTypes},
-      {key:'projectRoles', value:db.projectRoles},
-      {key:'vendorTypes',  value:db.vendorTypes},
-      {key:'clarGroups',   value:db.clarGroups},
-      {key:'budgetEquipmentSplit', value:db.budgetEquipmentSplit},
-      {key:'budgetQtyConversions', value:db.budgetQtyConversions},
-      {key:'budgetAutoRoutes',     value:db.budgetAutoRoutes},
-      {key:'bprCostCodeMap',       value:db.bprCostCodeMap || []},
-      {key:'bprProdItemMap',       value:db.bprProdItemMap || []}
-    ];
-    var r = await supabaseClient.from('kmi_settings').upsert(settingsRows);
-    if (r.error) errs.push('settings: ' + r.error.message);
+    // Settings - SETSYNC1: only keys this session changed since its last
+    // pull/push. Sending every key let stale tabs overwrite newer settings.
+    var settingsRows = [], _setSent = {};
+    SETTINGS_SYNC_KEYS.forEach(function(k){
+      var h = _setSnap(k);
+      if (!_setDirty(k, h)) return;
+      settingsRows.push({ key: k, value: _setNorm(k, db[k]) });
+      _setSent[k] = h;
+    });
+    if (settingsRows.length) {
+      var r = await supabaseClient.from('kmi_settings').upsert(settingsRows);
+      if (r.error) errs.push('settings: ' + r.error.message);
+      else Object.keys(_setSent).forEach(function(k){ if (_setSent[k] !== null) _setHash[k] = _setSent[k]; });   // pre-send hash, by design
+    }
     var _dpAfterPush = _rdRun.tables.some(function(t){ return (t.k === 'tmTickets' || t.k === 'cors') && t.ok && t.sent > 0; });   // DP1
     _rdRecord(_rdRun);   // RD1
 
@@ -71797,9 +71886,7 @@ async function _bf2PullImpl() {
                                 'bprCostCodeMap',
                                 'bprProdItemMap',
                                 'truckingPin'];
-    (settings.data || []).forEach(function(row) {
-      if (ALLOWED_SETTING_KEYS.indexOf(row.key) !== -1) db[row.key] = row.value;
-    });
+    _setApplyPulled(settings, ALLOWED_SETTING_KEYS);   // SETSYNC1
     // Migrate legacy laborRates → laborRateSets if the cloud only has the old key
     if (!db.laborRateSets && Array.isArray(db.laborRates) && db.laborRates.length) {
       db.laborRateSets = [{id:'lrs1', label:'Current Rates', rates:db.laborRates}];
