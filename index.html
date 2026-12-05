@@ -41768,7 +41768,7 @@ async function _eqbPinSave(){
   db.truckingPin=v; saveDB(); closeModal();
   showToast('Trucking PIN updated','success');
   if(supabaseClient){
-    try{ var r=await supabaseClient.from('kmi_settings').upsert({key:'truckingPin', value:v}); if(r&&r.error) showToast('PIN not saved to cloud: '+r.error.message,'error'); }
+    try{ var r=await kmiSettingPutForce('truckingPin', v); /* SETSYNC2 */ if(r&&r.error) showToast('PIN not saved to cloud: '+r.error.message,'error'); }
     catch(err){ showToast('PIN save failed: '+((err&&err.message)||err),'error'); }
   }
 }
@@ -47424,9 +47424,7 @@ function _bprLearnMappingsApply(projectId, scope) {
     _bprMergeMappingsInto(db.bprCostCodeMap, mappings);
     // Persist to Supabase if connected
     if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-      supabaseClient.from('kmi_settings')
-        .upsert({ key: 'bprCostCodeMap', value: db.bprCostCodeMap })
-        .then(function(r){ if (r && r.error) console.warn('bprCostCodeMap sync error:', r.error.message); });
+      kmiSettingSaveNow('bprCostCodeMap');   // SETSYNC2
     }
   } else {
     var p = getProj(projectId); if (!p) { closeModal(); return; }
@@ -48369,9 +48367,7 @@ function _prodBprLearnApply(projectId, scope){
     db.bprProdItemMap = Array.isArray(db.bprProdItemMap) ? db.bprProdItemMap : [];
     _prodBprMergeMappingsInto(db.bprProdItemMap, mappings);
     if (typeof supabaseClient !== 'undefined' && supabaseClient){
-      supabaseClient.from('kmi_settings')
-        .upsert({ key: 'bprProdItemMap', value: db.bprProdItemMap })
-        .then(function(r){ if (r && r.error) console.warn('bprProdItemMap sync error:', r.error.message); });
+      kmiSettingSaveNow('bprProdItemMap');   // SETSYNC2
     }
   } else {
     var p = getProj(projectId); if (!p) { closeModal(); return; }
@@ -50556,9 +50552,7 @@ function bprCcMapSave(idx) {
 
   saveDB();
   if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-    supabaseClient.from('kmi_settings')
-      .upsert({ key: 'bprCostCodeMap', value: db.bprCostCodeMap })
-      .then(function(r){ if (r && r.error) console.warn('bprCostCodeMap sync error:', r.error.message); });
+    kmiSettingSaveNow('bprCostCodeMap');   // SETSYNC2
   }
   closeModal();
   renderBprCostCodeMap();
@@ -50574,9 +50568,7 @@ function bprCcMapRemove(idx) {
   db.bprCostCodeMap = rows;
   saveDB();
   if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-    supabaseClient.from('kmi_settings')
-      .upsert({ key: 'bprCostCodeMap', value: db.bprCostCodeMap })
-      .then(function(r){ if (r && r.error) console.warn('bprCostCodeMap sync error:', r.error.message); });
+    kmiSettingSaveNow('bprCostCodeMap');   // SETSYNC2
   }
   renderBprCostCodeMap();
 }
@@ -50669,9 +50661,7 @@ function saveEquipmentSplit() {
   saveDB();
   // Persist to Supabase as a settings row (if connected)
   if (supabaseClient) {
-    supabaseClient.from('kmi_settings')
-      .upsert({key:'budgetEquipmentSplit', value:next})
-      .then(function(r){ if (r && r.error) console.warn('budgetEquipmentSplit sync error:', r.error.message); });
+    kmiSettingSaveNow('budgetEquipmentSplit');   // SETSYNC2
   }
   renderBudgetSettingsForms();  // refresh sum indicator
 }
@@ -50684,9 +50674,7 @@ function saveQtyConversions() {
   db.budgetQtyConversions = next;
   saveDB();
   if (supabaseClient) {
-    supabaseClient.from('kmi_settings')
-      .upsert({key:'budgetQtyConversions', value:next})
-      .then(function(r){ if (r && r.error) console.warn('budgetQtyConversions sync error:', r.error.message); });
+    kmiSettingSaveNow('budgetQtyConversions');   // SETSYNC2
   }
 }
 
@@ -50856,9 +50844,7 @@ function bgSaveRoute(ruleId) {
   db.budgetAutoRoutes = rules;
   saveDB();
   if (supabaseClient) {
-    supabaseClient.from('kmi_settings')
-      .upsert({key:'budgetAutoRoutes', value:rules})
-      .then(function(r){ if (r && r.error) console.warn('budgetAutoRoutes sync error:', r.error.message); });
+    kmiSettingSaveNow('budgetAutoRoutes');   // SETSYNC2
   }
   closeModal();
   renderAutoRoutes();
@@ -50873,9 +50859,7 @@ function bgDeleteRoute(ruleId) {
   db.budgetAutoRoutes = rules.filter(function(x){ return x.id !== ruleId; });
   saveDB();
   if (supabaseClient) {
-    supabaseClient.from('kmi_settings')
-      .upsert({key:'budgetAutoRoutes', value:db.budgetAutoRoutes})
-      .then(function(r){ if (r && r.error) console.warn('budgetAutoRoutes sync error:', r.error.message); });
+    kmiSettingSaveNow('budgetAutoRoutes');   // SETSYNC2
   }
   renderAutoRoutes();
 }
@@ -60744,11 +60728,11 @@ function _prodPrevWeekRange() {
   var prevSun = new Date(prevSat);        prevSun.setDate(prevSat.getDate() - 6);
   return { start: _prodDateStr(prevSun), end: _prodDateStr(prevSat) };
 }
-function _prodRecentUnitsForLine(projectId, lineId) {
+function _prodRecentUnitsForLine(projectId, lineId, weekStart) {   // TRKWEEK1: weekStart optional
   // Daily grain: sum this line's units across the previous complete
   // Sun–Sat calendar week. Strict window — no fallback to older weeks,
   // so a line with no entries last week reads 0.
-  var range = _prodPrevWeekRange();
+  var range = weekStart ? { start:weekStart, end:_prodAddDays(weekStart, 6) } : _prodPrevWeekRange();   // TRKWEEK1
   var total = 0;
   (db.prodWeekly || []).forEach(function(r){
     if (String(r.projectId) !== String(projectId)) return;
@@ -60865,7 +60849,7 @@ function _prodWeekBandHtml(p, weekStart) {
     return '<div style="background:#FDFAF1;border:1px solid #EFE4C6;border-left:3px solid #C8A84B;padding:14px 18px;margin-bottom:16px">' +
       '<div style="font-size:12px;font-weight:700;letter-spacing:.7px;text-transform:uppercase;color:#7A6420">Week of ' +
       _prodEsc(_prodWeekRangeLabel(W.weekStart, W.weekEnd)) + '</div>' +
-      '<div style="font-size:13px;color:#9C8C5E;margin-top:6px">Nothing was entered for this job last week.</div></div>';
+      '<div style="font-size:13px;color:#9C8C5E;margin-top:6px">Nothing was entered for this job during this week.</div></div>';   // TRKWEEK1
   }
   var vr = W.tot.earn - W.tot.act;
   var vcol = vr >= 0 ? '#1F7A4D' : '#A32D2D';
@@ -60879,6 +60863,9 @@ function _prodWeekBandHtml(p, weekStart) {
     ? '<span style="margin-left:auto;font-size:11px;font-weight:600;background:#fff;border:1px solid #BCD9C6;color:#1F7A4D;padding:3px 9px;border-radius:100px">Approved' +
       (Number(appr.revision) > 0 ? ' \u00b7 revised' : '') + '</span>'
     : '<span style="margin-left:auto;font-size:11px;font-weight:600;background:#fff;border:1px solid #C8A84B;color:#7A6420;padding:3px 9px;border-radius:100px">Awaiting approval</span>';
+  // TRKWEEK1: the current week is still being entered, not waiting on approval.
+  if (!(appr && appr.status === 'approved') && W.weekStart > _prodPrevWeekRange().start)
+    pill = '<span style="margin-left:auto;font-size:11px;font-weight:600;background:#fff;border:1px solid #D6DCE8;color:#3D4356;padding:3px 9px;border-radius:100px">In progress</span>';
   var rows = W.lines.map(function(r){
     var dcol = r.dMdu == null ? '#B3B7C2' : (r.dMdu >= 0 ? '#1F7A4D' : '#A32D2D');
     var dtxt = r.dMdu == null ? '\u2014' : ((r.dMdu > 0 ? '+' : '\u2212') + n1(Math.abs(r.dMdu)));
@@ -60948,7 +60935,7 @@ function _prodTrackingCompute(p, asOf) {
       var actMdu = (perUnit>0) ? (mdc / perUnit) : null;
       var earn$ = est$ * pct;
       prod.push({ name:l.itemName, estU:estU, jtdU:jtdU, bal:estU-jtdU, pct:pct,
-        recent:_prodRecentUnitsForLine(p.id, l.id), estMdu:estMdu, actMdu:actMdu,
+        recent:_prodRecentUnitsForLine(p.id, l.id, asOf ? _prodWeekStartOf(asOf) : null), estMdu:estMdu, actMdu:actMdu,   // TRKWEEK1
         est:est$, earn:earn$, act:act, perUnit:perUnit, varv:earn$-act });
       s.estU+=estU; s.jtdU+=jtdU; s.est+=est$; s.earn+=earn$; s.act+=act;
       if (isGen) { generalLabor += est$; } else { var b = _catBucket(effCat); b.direct += est$; b.estU += estU; b.jtdU += jtdU; b.prodDirect += est$; b.prodEarn += earn$; }
@@ -62149,6 +62136,63 @@ async function prodReviewApproveAllClean() {
   }
 }
 
+// == TRKWEEK1: week navigation on the Tracking screen ====================
+// One selected week (its Sunday). Default and "Latest" are the last complete
+// Sun-Sat week, the week the weekly packet reports on; one step past it is
+// "this week so far". Resets to Latest when the project changes.
+var _prodTrackWeek = null, _prodTrackWeekProj = null;
+function _prodTrackWeekBounds(p) {
+  var latest = _prodPrevWeekRange().start, max = _prodAddDays(latest, 7), first = null;
+  (db.prodWeekly || []).forEach(function(r){
+    if (String(r.projectId) !== String(p.id)) return;
+    var d = String(r.weekEnding || ''); if (!d) return;
+    if (first == null || d < first) first = d;
+  });
+  var min = first ? _prodWeekStartOf(first) : latest;
+  if (!min || min > latest) min = latest;
+  return { min:min, latest:latest, max:max };
+}
+function _prodTrackWeekFor(p) {
+  var b = _prodTrackWeekBounds(p);
+  if (String(_prodTrackWeekProj) !== String(p.id) || !_prodTrackWeek) { _prodTrackWeek = b.latest; _prodTrackWeekProj = p.id; }
+  if (_prodTrackWeek < b.min) _prodTrackWeek = b.min;
+  if (_prodTrackWeek > b.max) _prodTrackWeek = b.max;
+  return _prodTrackWeek;
+}
+function prodTrackGo(day) {
+  var p = _prodCurrentProject(); if (!p || !day) return;
+  var s = _prodWeekStartOf(day); if (!s) return;
+  _prodTrackWeekProj = p.id; _prodTrackWeek = s;
+  renderProdTrackingView();
+}
+function prodTrackExportPdf() {
+  var p = _prodCurrentProject(); if (!p) return;
+  prodExportTrackingPdf({ weekStart:_prodTrackWeekFor(p) });
+}
+function _prodTrackWeekBarHtml(p, ws) {
+  var b = _prodTrackWeekBounds(p), we = _prodAddDays(ws, 6), inProg = ws > b.latest;
+  function nav(label, aria, target, off){
+    return '<button class="btn" aria-label="' + aria + '" style="width:32px;padding:6px 0"' +
+      (off ? ' disabled' : (' onclick="prodTrackGo(\'' + target + '\')"')) + '>' + label + '</button>';
+  }
+  var title = inProg ? 'This week so far' : ('Week ending ' + _prodWeekLabel(we));
+  var sub = _prodWeekRangeLabel(ws, we) + (inProg ? ' \u00b7 in progress' : '');
+  var thru = inProg ? 'Job-to-date through today' : ('Job-to-date through ' + _prodWeekLabel(we));
+  return '<div class="card"><div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">' +
+      '<div style="display:flex;align-items:center;gap:8px">' +
+        nav('\u2039', 'Previous week', _prodAddDays(ws, -7), ws <= b.min) +
+        '<div style="min-width:220px;text-align:center">' +
+          '<div style="font-size:15px;font-weight:600">' + _prodEsc(title) + '</div>' +
+          '<div style="font-size:11px;color:#888">' + _prodEsc(sub) + '</div></div>' +
+        nav('\u203a', 'Next week', _prodAddDays(ws, 7), ws >= b.max) +
+      '</div>' +
+      '<input type="date" aria-label="Jump to week" value="' + we + '" min="' + b.min + '" max="' + _prodAddDays(b.max, 6) + '" onchange="prodTrackGo(this.value)" style="padding:6px 8px;border:1px solid #ddd;border-radius:6px;font-family:inherit">' +
+      '<button class="btn btn-sm"' + (ws === b.latest ? ' disabled' : (' onclick="prodTrackGo(\'' + b.latest + '\')"')) + '>Latest</button>' +
+      '<div style="flex:1"></div>' +
+      '<div style="font-size:12px;color:#888">' + _prodEsc(thru) + '</div>' +
+      '<button class="btn btn-pdf btn-sm" onclick="prodTrackExportPdf()">\u2913 Export PDF</button>' +
+    '</div></div>';
+}
 function renderProdTrackingView() {
   var host = g('nprj-prod-subcontent'); if (!host) return;
   var p = _prodCurrentProject(); if (!p) return;
@@ -62175,7 +62219,24 @@ function renderProdTrackingView() {
   function td(v){ return '<td style="text-align:right">' + v + '</td>'; }
   function vtd(v){ var col = v>0?'#1F7A4D':(v<0?'#A32D2D':'#555'); return '<td style="text-align:right;color:' + col + ';font-weight:600">' + (v>0?'+':'') + fmtC(v) + '</td>'; }
   function estLineDollars(l){ var c = comp.perLine[l.id]; return (c ? c.pre : 0) * comp.wageMult; }
-  var C = _prodTrackingCompute(p);
+  // TRKWEEK1: the whole screen shows the job as of the selected week's Saturday;
+  // change figures compare against the Saturday before.
+  var ws = _prodTrackWeekFor(p), asOf = _prodAddDays(ws, 6), asOfPrev = _prodAddDays(ws, -1);
+  var C = _prodTrackingCompute(p, asOf);
+  var Cp = _prodTrackingCompute(p, asOfPrev);
+  var GOOD = '#1F7A4D', BAD = '#A32D2D', FLAT = '#888';
+  function _trkCell(txt, col){ return '<td style="text-align:right;font-size:12px;font-weight:600;color:' + col + '">' + txt + '</td>'; }
+  function _trkDMdu(a, b){
+    if (a == null) return _trkCell('\u2014', '#B3B7C2');
+    if (b == null) return _trkCell('new', FLAT);
+    var d = a - b; if (Math.abs(d) < 0.005) return _trkCell('\u2014', FLAT);
+    return _trkCell((d > 0 ? '\u25b2 +' : '\u25bc \u2212') + Math.abs(d).toFixed(2), d > 0 ? GOOD : BAD);
+  }
+  function _trkDMoney(d){
+    if (Math.abs(d) < 0.5) return _trkCell('\u2014', FLAT);
+    return _trkCell((d > 0 ? '\u25b2 +' : '\u25bc \u2212') + fmtC(Math.abs(d)), d > 0 ? GOOD : BAD);
+  }
+  function _trkLine(txt, col){ return '<div style="font-size:12px;font-weight:600;margin-top:4px;color:' + col + '">' + txt + '</div>'; }
 
   var prodLines = lines.filter(function(l){ return l.lineType === 'production'; });
   var fieldLines = lines.filter(function(l){ return l.lineType !== 'production'; });
@@ -62184,13 +62245,18 @@ function renderProdTrackingView() {
   var sEstU=0, sJtdU=0, sEst=0, sEarn=0, sAct=0;
   var prodBody = prodLines.map(function(l){
     var estU = Number(l.estUnits)||0, estMdu = Number(l.estMdu)||0;
-    var jtd = _prodJtdForLine(p.id, l.id), jtdU = jtd.units;
+    var jtd = _prodJtdForLine(p.id, l.id, asOf), jtdU = jtd.units;   // TRKWEEK1
     var bal = estU - jtdU, pct = estU>0 ? jtdU/estU : 0;
     var act = jtd.f*fRate + jtd.m*mRate + jtd.p*pRate + jtd.l*lRate;   // PCC1
     var perUnit = jtdU>0 ? act/jtdU : 0;
     var actMdu = (perUnit>0) ? (mdc / perUnit) : null;
     var est$ = estLineDollars(l), earn$ = est$ * pct, v = earn$ - act;
-    var recent = _prodRecentUnitsForLine(p.id, l.id);
+    // TRKWEEK1: the same line a week earlier, for the change columns.
+    var jp = _prodJtdForLine(p.id, l.id, asOfPrev);
+    var actP = jp.f*fRate + jp.m*mRate + jp.p*pRate + jp.l*lRate;
+    var actMduP = (jp.units > 0 && actP > 0) ? (mdc / (actP / jp.units)) : null;
+    var vP = est$ * (estU > 0 ? jp.units / estU : 0) - actP;
+    var recent = _prodRecentUnitsForLine(p.id, l.id, ws);   // TRKWEEK1: selected week
     sEstU+=estU; sJtdU+=jtdU; sEst+=est$; sEarn+=earn$; sAct+=act;
     var mduCol = (actMdu==null) ? '#555' : (actMdu >= estMdu ? '#1F7A4D' : '#A32D2D');
     return '<tr><td>' + _prodEsc(l.itemName) + '</td>' +
@@ -62198,8 +62264,9 @@ function renderProdTrackingView() {
       td(recent ? n(recent) : '\u2014') +
       td(estMdu ? estMdu.toFixed(2) : '\u2014') +
       '<td style="text-align:right;color:' + mduCol + ';font-weight:600">' + (actMdu==null ? '\u2014' : actMdu.toFixed(2)) + '</td>' +
+      _trkDMdu(actMdu, actMduP) +   // TRKWEEK1
       td(fmtC(est$)) + td(fmtC(earn$)) + td(fmtC(act)) +
-      td(jtdU>0 ? fmtC(perUnit) : '\u2014') + vtd(v) + '</tr>';
+      td(jtdU>0 ? fmtC(perUnit) : '\u2014') + vtd(v) + _trkDMoney(v - vP) + '</tr>';
   }).join('');
 
   // ---- field rows ----
@@ -62213,32 +62280,40 @@ function renderProdTrackingView() {
   // ---- headline ----
   var totEst = C.totEst, totAct = C.totAct, totEarned = C.totEarned, totVar = C.totVar;
   var unitsPct = sEstU>0 ? sJtdU/sEstU : 0;
-  function metric(label, value, sub, accent){
+  function metric(label, value, sub, accent, delta){   // TRKWEEK1: delta
     return '<div class="card" style="border-left:3px solid ' + (accent||'var(--kmi)') + ';padding:14px 16px">' +
       '<div style="font-size:11px;color:#888;text-transform:uppercase;letter-spacing:.5px;margin-bottom:6px">' + label + '</div>' +
       '<div style="font-size:23px;font-weight:600' + (accent && accent!=='var(--kmi)' ? ';color:' + accent : '') + '">' + value + '</div>' +
+      (delta || '') +
       '<div style="font-size:11px;color:#888;margin-top:2px">' + sub + '</div></div>';
   }
   var varCol = totVar>0 ? '#1F7A4D' : (totVar<0 ? '#A32D2D' : 'var(--kmi)');
+  // TRKWEEK1: movement since the Saturday before.
+  var _dPts = (C.pctCompleteLabor - Cp.pctCompleteLabor) * 100, _dVar = totVar - Cp.totVar;
+  var _dPctHtml = Math.abs(_dPts) < 0.05 ? _trkLine('no change vs prior week', FLAT)
+    : _trkLine((_dPts > 0 ? '\u25b2 +' : '\u25bc \u2212') + Math.abs(_dPts).toFixed(1) + ' pts vs prior week', _dPts > 0 ? GOOD : BAD);
+  var _dVarHtml = Math.abs(_dVar) < 0.5 ? _trkLine('no change vs prior week', FLAT)
+    : _trkLine((_dVar > 0 ? '\u25b2 +' : '\u25bc \u2212') + fmtC(Math.abs(_dVar)) + ' vs prior week', _dVar > 0 ? GOOD : BAD);
   var metrics =
     '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px">' +
-      metric('% Complete', pc(C.pctCompleteLabor), n(sJtdU) + ' of ' + n(sEstU) + ' units \u00b7 labor-weighted', 'var(--kmi)') +
-      metric('Est. labor (full job)', fmtC(totEst), 'earned to date ' + fmtC(totEarned), 'var(--kmi)') +
-      metric('Actual labor (JTD)', fmtC(totAct), sJtdU>0 ? (fmtC(totAct/sJtdU) + ' / unit') : 'no units logged yet', 'var(--acd)') +
-      metric('Labor variance', (totVar>0?'+':'') + fmtC(totVar), 'earned \u2212 actual', varCol) +
+      metric('% Complete', pc(C.pctCompleteLabor), n(sJtdU) + ' of ' + n(sEstU) + ' units \u00b7 labor-weighted', 'var(--kmi)', _dPctHtml) +
+      metric('Est. labor (full job)', fmtC(totEst), 'earned to date ' + fmtC(totEarned), 'var(--kmi)', _trkLine('+' + fmtC(totEarned - Cp.totEarned) + ' earned this week', FLAT)) +
+      metric('Actual labor (JTD)', fmtC(totAct), sJtdU>0 ? (fmtC(totAct/sJtdU) + ' / unit') : 'no units logged yet', 'var(--acd)', _trkLine('+' + fmtC(totAct - Cp.totAct) + ' this week', FLAT)) +
+      metric('Labor variance', (totVar>0?'+':'') + fmtC(totVar), 'earned \u2212 actual', varCol, _dVarHtml) +
     '</div>';
 
   // ---- production table ----
   var prodTable = '<div class="card"><div style="font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.6px;margin-bottom:12px">Production items</div>' +
-    '<div style="overflow-x:auto"><table style="min-width:1080px;font-variant-numeric:tabular-nums"><thead><tr>' +
+    '<div style="overflow-x:auto"><table style="min-width:1240px;font-variant-numeric:tabular-nums"><thead><tr>' +
       '<th>Item</th><th style="text-align:right">Est units</th><th style="text-align:right">JTD units</th><th style="text-align:right">Balance</th>' +
-      '<th style="text-align:right">% comp</th><th style="text-align:right">Recent/wk</th><th style="text-align:right">Est MDU</th><th style="text-align:right">Act MDU</th>' +
-      '<th style="text-align:right">Est $</th><th style="text-align:right">Earned $</th><th style="text-align:right">Actual $</th><th style="text-align:right">$/unit</th><th style="text-align:right">Var $</th>' +
-    '</tr></thead><tbody>' + (prodBody || '<tr><td colspan="13" style="color:#aaa;text-align:center;padding:12px">No production items.</td></tr>') + '</tbody>' +
+      '<th style="text-align:right">% comp</th><th style="text-align:right">This wk</th><th style="text-align:right">Est MDU</th><th style="text-align:right">Act MDU</th><th style="text-align:right">\u0394 MDU</th>' +
+      '<th style="text-align:right">Est $</th><th style="text-align:right">Earned $</th><th style="text-align:right">Actual $</th><th style="text-align:right">$/unit</th><th style="text-align:right">Var $</th><th style="text-align:right">\u0394 Var</th>' +
+    '</tr></thead><tbody>' + (prodBody || '<tr><td colspan="15" style="color:#aaa;text-align:center;padding:12px">No production items.</td></tr>') + '</tbody>' +
     '<tfoot><tr style="border-top:2px solid #eee;font-weight:700">' +
       '<td>Production subtotal</td>' + td(n(sEstU)) + td(n(sJtdU)) + td(n(sEstU-sJtdU)) + td(pc(unitsPct)) +
-      td('') + td('') + td('') + td(fmtC(sEst)) + td(fmtC(sEarn)) + td(fmtC(sAct)) +
-      td(sJtdU>0?fmtC(sAct/sJtdU):'\u2014') + vtd(sEarn - sAct) + '</tr></tfoot></table></div></div>';
+      td('') + td('') + td('') + td('') + td(fmtC(sEst)) + td(fmtC(sEarn)) + td(fmtC(sAct)) +
+      td(sJtdU>0?fmtC(sAct/sJtdU):'\u2014') + vtd(sEarn - sAct) +
+      _trkDMoney((sEarn - sAct) - (Cp.prodTot.earn - Cp.prodTot.act)) + '</tr></tfoot></table></div></div>';   // TRKWEEK1
 
   // ---- field table ----
   var fieldTable = fieldLines.length ? ('<div class="card"><div style="font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.6px;margin-bottom:12px">Field labor</div>' +
@@ -62264,12 +62339,11 @@ function renderProdTrackingView() {
   var footnote = '<div style="font-size:11px;color:#999;line-height:1.6;margin-top:4px">' +
     'Actual MDU = ' + (defCrew ? ('default crew (' + _prodEsc(defCrew.name) + ') cost ' + fmtC(mdc)) : 'default crew cost') +
     ' \u00f7 Actual $/unit. Earned $ = Est $ \u00d7 % complete; variance is Earned \u2212 Actual. Field labor earns at the overall % complete (General items) or the category % complete (category-tied items). ' +
-    'Overall % complete is labor-weighted across categories, with General labor distributed by direct-labor share.</div>';
+    'Overall % complete is labor-weighted across categories, with General labor distributed by direct-labor share. ' +
+    'Everything shown is job-to-date through the selected week; \u25b2/\u25bc figures compare it with job-to-date one week earlier (green = better).</div>';   // TRKWEEK1
 
-  host.innerHTML =
-    '<div style="display:flex;justify-content:flex-end;margin-bottom:14px">' +
-      '<button class="btn btn-pdf btn-sm" onclick="prodExportTrackingPdf()">\u2913 Export PDF</button></div>' +
-    _prodRateHintHtml(p) + _prodWeekBandHtml(p) + metrics + prodTable + fieldTable + catTable + footnote;   // PRODRATES1
+  host.innerHTML = _prodTrackWeekBarHtml(p, ws) +   // TRKWEEK1
+    _prodRateHintHtml(p) + _prodWeekBandHtml(p, ws) + metrics + prodTable + fieldTable + catTable + footnote;   // PRODRATES1
 }
 
 // ── Tracking document PDF (Phase 3b) — landscape letter, jsPDF ──────────
@@ -62286,7 +62360,11 @@ function prodExportTrackingPdf(opts) {
     if (!opts.returnDoc) alert('Build the estimate first, then export.');
     return null;
   }
-  var C = _prodTrackingCompute(p);
+  // TRKWEEK1: job-to-date tables stop at the reported week's Saturday, so the
+  // tables and the weekly band describe the same week (a packet built midweek
+  // used to include the current week's days in the tables).
+  var _trkWs = opts.weekStart || _prodPrevWeekRange().start;
+  var C = _prodTrackingCompute(p, _prodAddDays(_trkWs, 6));
 
   var jsPDF = window.jspdf.jsPDF;
   var doc = new jsPDF({ unit:'pt', format:'letter', orientation:'landscape' });
@@ -62335,7 +62413,7 @@ function prodExportTrackingPdf(opts) {
 
   // ── Weekly band ── what moved last week, above the job-to-date tables.
   // Same _prodWeekCompute() the screen band uses, so the two cannot diverge.
-  var Wk = _prodWeekCompute(p, opts.weekStart || _prodPrevWeekRange().start);
+  var Wk = _prodWeekCompute(p, _trkWs);   // TRKWEEK1
   (function drawWeekBand(){
     function n1(v){ return (Number(v)||0).toFixed(1); }
     var rowsN = Math.min(Wk.lines.length, 8);
@@ -62352,7 +62430,7 @@ function prodExportTrackingPdf(opts) {
     }
     if (!Wk.lines.length) {
       sf('normal',9,[156,140,94]);
-      doc.text('Nothing was entered for this job last week.', LM+10, by+16);
+      doc.text('Nothing was entered for this job during this week.', LM+10, by+16);   // TRKWEEK1
       y += bandH + 14; return;
     }
     by += 15;
@@ -62541,7 +62619,7 @@ function prodExportTrackingPdf(opts) {
     doc.setPage(np);
   }
   if (opts.returnDoc) return doc;
-  doc.save('Production Tracking - ' + (p.number || p.name || 'project') + '.pdf');
+  doc.save('Production Tracking - ' + (p.number || p.name || 'project') + ' - week ending ' + _prodAddDays(_trkWs, 6) + '.pdf');   // TRKWEEK1
   return doc;
 }
 
@@ -67955,7 +68033,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-02-SETSYNC1';
+var KMI_BUILD = '2026-12-05-TRKWEEK1';
 
 var _kmiSessionId = (function(){
   try {
@@ -69937,6 +70015,11 @@ var SETTINGS_SYNC_KEYS = ['stdClar','projClar','exclusions','costTmpls','laborRa
 var SETTINGS_EMPTY_ARRAY = { materialTemplates:1, crewTemplates:1, bprCostCodeMap:1, bprProdItemMap:1 };
 var _setHash = {};
 var _setLastRefresh = 0, _setBusy = false;
+var _setVer = {};                      // SETSYNC2: key -> server updated_at this copy is based on
+var _setChain = Promise.resolve();     // SETSYNC2: one settings write/refresh at a time per tab
+var _setLast = [];                     // SETSYNC2: rejected saves (kmiSettingsReport)
+var _setBase = {};                     // SETSYNC2: key -> copy of the value the version refers to
+function _setCopy(v) { try { return JSON.parse(JSON.stringify(v === undefined ? null : v)); } catch (x) { return null; } }
 
 function _setNorm(k, v) {
   if ((v === undefined || v === null) && SETTINGS_EMPTY_ARRAY[k]) return [];
@@ -69975,45 +70058,223 @@ function _setApplyPulled(res, allowedKeys) {
       return;
     }
     if (server[k]) db[k] = server[k].value;
+    _setVer[k] = server[k] ? (server[k].updated_at || null) : null;   // SETSYNC2
+    _setBase[k] = _setCopy(db[k]);
     var h = _setSnap(k);
     if (h !== null) _setHash[k] = h;
   });
 }
 
-// Delta refresh: pick up settings other sessions saved.
-async function kmiSettingsRefresh(reason) {
-  if (!supabaseClient || _syncing || _setBusy) return;
+// Delta refresh: pick up settings other sessions saved. SETSYNC2: takes a
+// key only when its server version moved; runs on the settings chain so it
+// never interleaves with this tab's own settings saves.
+function kmiSettingsRefresh(reason) {
+  if (!supabaseClient || _setBusy) return;
   if (!Object.keys(_setHash).length) return;           // no full load yet
   if (reason !== 'wake' && reason !== 'online' && Date.now() - _setLastRefresh < 120000) return;
-  _setBusy = true; _syncing = true; _setLastRefresh = Date.now();
-  var changed = [];
-  try {
-    var r = await supabaseClient.from('kmi_settings').select('key,value').in('key', SETTINGS_SYNC_KEYS);
-    if (r.error) { console.warn('[settings] refresh: ' + r.error.message); return; }
-    (r.data || []).forEach(function(row){
-      var k = row.key;
-      if (!_setHas(k)) return;
-      var cur = _setSnap(k);
-      if (cur !== _setHash[k]) return;                  // unsaved local change - it pushes next
-      var h = _setHashOf(k, row.value);
-      if (h === null || h === cur) return;
-      db[k] = row.value;
-      _setHash[k] = _setSnap(k);
-      changed.push(k);
-    });
-  } catch (x) {
-    console.warn('[settings] refresh:', (x && x.message) || x);
-  } finally {
-    _syncing = false; _setBusy = false;
-    _kmiRequeuePush();
-  }
-  if (!changed.length) return;
-  console.info('[settings] refreshed from server: ' + changed.join(', '));
+  _setBusy = true; _setLastRefresh = Date.now();
+  return _setRun(async function(){
+    var changed = [];
+    try {
+      var r = await supabaseClient.from('kmi_settings').select('key,value,updated_at').in('key', SETTINGS_SYNC_KEYS);
+      if (r.error) { console.warn('[settings] refresh: ' + r.error.message); return; }
+      (r.data || []).forEach(function(row){
+        var k = row.key;
+        if (!_setHas(k)) return;
+        if (String(row.updated_at || '') === String(_setVer[k] || '')) return;   // same version
+        if (_setDirty(k, _setSnap(k))) return;          // unsaved local change - its save settles it
+        db[k] = row.value;
+        _setVer[k] = row.updated_at || null;
+        _setBase[k] = _setCopy(row.value);
+        var h = _setSnap(k); if (h !== null) _setHash[k] = h;
+        changed.push(k);
+      });
+    } catch (x) {
+      console.warn('[settings] refresh:', (x && x.message) || x);
+    } finally {
+      _setBusy = false;
+    }
+    if (!changed.length) return;
+    console.info('[settings] refreshed from server: ' + changed.join(', '));
+    _setAfterServerChange();
+  });
+}
+
+// -- SETSYNC2: version-checked settings saves -------------------------------
+// Every write goes through kmi_settings_put (SECURITY DEFINER; direct table
+// writes are revoked). Synced keys send the updated_at this copy is based on;
+// the server refuses the save if the row moved since, and hands back the
+// current copy, which replaces ours and raises a notice.
+function _setRun(fn) {
+  var p = _setChain.then(function(){ return fn(); });
+  _setChain = p.catch(function(){});
+  return p;
+}
+
+function _setAfterServerChange() {
   try { if (typeof _origSaveDB === 'function') _origSaveDB(); } catch (x) {}   // local cache only, no push
   try {
     var pg = document.querySelector('.pg.active');
     if (pg && pg.id === 'pg-templates' && typeof renderTemplates === 'function') renderTemplates();
   } catch (x) { console.warn('[settings] re-render:', x); }
+}
+
+// Runs on the chain. Re-checks dirtiness at run time, so a queued duplicate
+// (direct save + debounced push of the same key) becomes a no-op.
+async function _setPutKey(k) {
+  if (!supabaseClient) return { skipped: true };
+  var h = _setSnap(k);
+  if (!_setDirty(k, h)) return { skipped: true };
+  var mine = _setNorm(k, db[k]), mineCopy = null;
+  try { mineCopy = JSON.parse(JSON.stringify(mine)); } catch (x) {}
+  var r = await supabaseClient.rpc('kmi_settings_put', {
+    p_key: k, p_value: mine, p_base_updated_at: _setVer[k] || null, p_force: false });
+  if (r.error) return { error: r.error };
+  var d = r.data || {};
+  if (d.ok) {
+    if (h !== null) _setHash[k] = h;                     // pre-send hash: edits made meanwhile stay dirty
+    _setVer[k] = d.updated_at || null;
+    _setBase[k] = mineCopy;
+    return { ok: true };
+  }
+  var base = _setBase[k];
+  db[k] = d.value;
+  _setVer[k] = d.updated_at || null;
+  _setBase[k] = _setCopy(d.value);
+  var h2 = _setSnap(k); if (h2 !== null) _setHash[k] = h2;
+  return { conflict: true, k: k, mine: mineCopy, base: base, theirs: d.value, by: d.updated_by || '', at: d.updated_at || '' };
+}
+
+// Save one synced key now (replaces the old direct upserts).
+function kmiSettingSaveNow(k) {
+  if (!supabaseClient) return Promise.resolve(null);
+  return _setRun(function(){ return _setPutKey(k); }).then(function(res){
+    if (res && res.conflict) _setConflicts([res]);
+    else if (res && res.error) console.warn('[settings] ' + k + ' save error:', res.error.message);
+    return res;
+  }, function(x){ console.warn('[settings] ' + k + ' save failed:', (x && x.message) || x); return null; });
+}
+
+// Admin-only keys outside the synced set: saved without a version check.
+async function kmiSettingPutForce(k, v) {
+  if (!supabaseClient) return { error: { message: 'Not connected' } };
+  var r = await supabaseClient.rpc('kmi_settings_put', { p_key: k, p_value: v, p_base_updated_at: null, p_force: true });
+  return { data: r.data, error: r.error || null };
+}
+
+var SETTINGS_LABELS = {
+  laborRateSets:'Labor rates', crewTemplates:'Crews', materialTemplates:'Material templates',
+  costTmpls:'Cost templates', stdClar:'Standard clarifications', projClar:'Project clarifications',
+  exclusions:'Exclusions', companyTypes:'Company types', projectTypes:'Project types',
+  projectRoles:'Project roles', vendorTypes:'Vendor types', clarGroups:'Clarification groups',
+  budgetEquipmentSplit:'Budget equipment split', budgetQtyConversions:'Budget quantity conversions',
+  budgetAutoRoutes:'Budget auto-routing rules', bprCostCodeMap:'BPR cost code map',
+  bprProdItemMap:'BPR production item map'
+};
+
+// Key-order-independent JSON (jsonb reorders object keys).
+function _setStable(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v === undefined ? null : v);
+  if (Array.isArray(v)) return '[' + v.map(_setStable).join(',') + ']';
+  return '{' + Object.keys(v).sort().map(function(k){ return JSON.stringify(k) + ':' + _setStable(v[k]); }).join(',') + '}';
+}
+
+function _setWho(email) {
+  var e = String(email || '').toLowerCase();
+  if (!e) return { self: false, name: 'Someone' };
+  if (_currentUser && String(_currentUser.email || '').toLowerCase() === e) return { self: true, name: 'You' };
+  var u = (db.users || []).find(function(x){ return String(x.email || '').toLowerCase() === e; });
+  var nm = u ? ((((u.firstName || '') + ' ' + (u.lastName || '')).trim()) || u.email) : email;
+  return { self: false, name: nm };
+}
+
+// What this tab had that the saved copy doesn't - so it can be re-entered.
+function _setLostLines(k, mine, theirs, base) {
+  var ref = (base !== undefined && base !== null) ? base : theirs;
+  var out = [], m2 = function(x){ return '$' + (Number(x) || 0).toFixed(2); };
+  if (k === 'laborRateSets' && Array.isArray(mine)) {
+    var tSets = {};
+    (Array.isArray(ref) ? ref : []).forEach(function(s){ tSets[String(s.id)] = s; });
+    mine.forEach(function(s){
+      var ts = tSets[String(s.id)], tr = {};
+      ((ts && ts.rates) || []).forEach(function(r){ tr[String(r.id)] = r; });
+      (s.rates || []).forEach(function(r){
+        if (ts && tr[String(r.id)] && _setStable(tr[String(r.id)]) === _setStable(r)) return;
+        out.push((s.label || 'Rate set') + ' \u203a ' + (r.classification || '?') +
+          ': std ' + m2(r.stdCostRate) + ' cost / ' + m2(r.stdCoRate) + ' CO' +
+          ((Number(r.otCostRate) || Number(r.otCoRate)) ? ', 1.5x ' + m2(r.otCostRate) + ' / ' + m2(r.otCoRate) : '') +
+          ((Number(r.dtCostRate) || Number(r.dtCoRate)) ? ', 2x ' + m2(r.dtCostRate) + ' / ' + m2(r.dtCoRate) : ''));
+      });
+    });
+    if (out.length) return out;
+  }
+  if (Array.isArray(mine) && k !== 'laborRateSets') {
+    var tById = {};
+    (Array.isArray(ref) ? ref : []).forEach(function(x){ if (x && x.id != null) tById[String(x.id)] = x; });
+    mine.forEach(function(x){
+      if (!x || typeof x !== 'object' || x.id == null) return;
+      var t = tById[String(x.id)];
+      if (t && _setStable(t) === _setStable(x)) return;
+      out.push(String(x.name || x.label || x.title || x.classCode || ('Item ' + x.id)));
+    });
+    if (out.length) return out;
+  }
+  return ['Your edit to this setting'];
+}
+
+function _setConflicts(list) {
+  if (!list || !list.length) return;
+  _setAfterServerChange();
+  var at = new Date().toISOString();
+  list.forEach(function(c){
+    _setLast.unshift({ at: at, key: c.k, by: c.by, version: c.at, mine: c.mine });
+  });
+  _setLast = _setLast.slice(0, 25);
+  console.warn('[settings] ' + list.length + ' setting save(s) refused - someone saved first. kmiSettingsReport() for detail.');
+  try {
+    var cont = document.getElementById('toast-container');
+    if (!cont) { cont = _vgEl('div', 'toast-container'); cont.id = 'toast-container'; document.body.appendChild(cont); }
+    var el = _vgEl('div', 'toast vg'), body = _vgEl('div', 'toast-msg');
+    el.appendChild(_vgEl('div', 'toast-icon', '!'));
+    el.appendChild(body);
+    list.forEach(function(c, i){
+      var who = _setWho(c.by), when = (typeof _vgWhen === 'function') ? _vgWhen(c.at) : '';
+      var lbl = SETTINGS_LABELS[c.k] || c.k;
+      body.appendChild(_vgEl('div', 'vg-title', 'Your change to ' + lbl + ' wasn\u2019t saved'));
+      body.appendChild(_vgEl('div', 'vg-sub', who.self
+        ? 'You saved ' + lbl + ' from another window or device' + (when ? ' at ' + when : '') + '. That version is loaded now.'
+        : who.name + ' changed ' + lbl + (when ? ' at ' + when : '') + '. The latest version is loaded now \u2014 re-enter your change if it\u2019s still needed.'));
+      var lines = _setLostLines(c.k, c.mine, c.theirs, c.base);
+      var box = _vgEl('div', 'vg-box');
+      box.appendChild(_vgEl('div', 'vg-box-h', 'What you changed'));
+      lines.slice(0, 8).forEach(function(t){ box.appendChild(_vgEl('div', 'vg-line', t)); });
+      if (lines.length > 8) box.appendChild(_vgEl('div', 'vg-line', '+' + (lines.length - 8) + ' more'));
+      body.appendChild(box);
+    });
+    var acts = _vgEl('div', 'vg-acts');
+    var close = function(){
+      if (el._dismissed) return; el._dismissed = true; el.classList.add('dismissing');
+      setTimeout(function(){ if (el.parentNode) el.parentNode.removeChild(el); }, 220);
+    };
+    if (list.some(function(c){ return c.k === 'laborRateSets' || c.k === 'crewTemplates' || c.k === 'materialTemplates' || c.k === 'costTmpls'; })) {
+      var go = _vgEl('button', 'vg-btn', 'Open Templates'); go.type = 'button';
+      go.onclick = function(){ try { nav('templates'); } catch (x) {} };
+      acts.appendChild(go);
+    }
+    var dis = _vgEl('button', 'vg-btn ghost', 'Dismiss'); dis.type = 'button'; dis.onclick = close;
+    acts.appendChild(dis);
+    body.appendChild(acts);
+    cont.appendChild(el);
+  } catch (x) {
+    alert('A settings change was not saved because someone else saved first. The latest version is loaded.');
+  }
+}
+
+function kmiSettingsReport() {
+  console.info('[settings] versions:', JSON.stringify(_setVer));
+  if (!_setLast.length) { console.info('[settings] no refused saves this session'); return []; }
+  console.table(_setLast.map(function(x){ return { at: x.at, key: x.key, by: x.by, version: x.version }; }));
+  return _setLast;
 }
 
 // ── RD1: Row-level diff sync ─────────────────────────────────────────
@@ -70987,18 +71248,15 @@ async function pushToSupabase() {
     if (errs.length === _actErrs && _actSnap !== null) _tblHash.activity = _actSnap;   // RD1
     // Settings - SETSYNC1: only keys this session changed since its last
     // pull/push. Sending every key let stale tabs overwrite newer settings.
-    var settingsRows = [], _setSent = {};
-    SETTINGS_SYNC_KEYS.forEach(function(k){
-      var h = _setSnap(k);
-      if (!_setDirty(k, h)) return;
-      settingsRows.push({ key: k, value: _setNorm(k, db[k]) });
-      _setSent[k] = h;
-    });
-    if (settingsRows.length) {
-      var r = await supabaseClient.from('kmi_settings').upsert(settingsRows);
-      if (r.error) errs.push('settings: ' + r.error.message);
-      else Object.keys(_setSent).forEach(function(k){ if (_setSent[k] !== null) _setHash[k] = _setSent[k]; });   // pre-send hash, by design
+    // SETSYNC2: each changed key goes through the version-checked server
+    // function on this tab's settings chain.
+    var _setKeys = SETTINGS_SYNC_KEYS.filter(function(k){ return _setDirty(k, _setSnap(k)); }), _setConf = [];
+    for (var _sk = 0; _sk < _setKeys.length; _sk++) {
+      var _sr = await _setRun((function(k){ return function(){ return _setPutKey(k); }; })(_setKeys[_sk]));
+      if (_sr && _sr.error) errs.push('settings ' + _setKeys[_sk] + ': ' + _sr.error.message);
+      else if (_sr && _sr.conflict) _setConf.push(_sr);
     }
+    if (_setConf.length) _setConflicts(_setConf);
     var _dpAfterPush = _rdRun.tables.some(function(t){ return (t.k === 'tmTickets' || t.k === 'cors') && t.ok && t.sent > 0; });   // DP1
     _rdRecord(_rdRun);   // RD1
 
@@ -71898,9 +72156,7 @@ async function _bf2PullImpl() {
     // 27/23) loaded from the cloud, and re-persist so the saved setting and
     // the Procurement module agree.
     if (_normalizeBudgetQtyConversions() && supabaseClient) {
-      supabaseClient.from('kmi_settings')
-        .upsert({key:'budgetQtyConversions', value:db.budgetQtyConversions})
-        .then(function(r){ if (r && r.error) console.warn('budgetQtyConversions normalize sync error:', r.error.message); });
+      kmiSettingSaveNow('budgetQtyConversions');   // SETSYNC2
     }
 
     // Save to localStorage as cache. Routed through saveDB() rather than
@@ -72493,9 +72749,9 @@ async function saveEmailSettings() {
     showEmailSettingsMsg('error', 'Test recipient is not a valid email address.'); return;
   }
   try {
-    var r1 = await supabaseClient.from('kmi_settings').upsert({ key: 'emailTestMode',      value: checked });
+    var r1 = await kmiSettingPutForce('emailTestMode', checked);   // SETSYNC2
     if (r1.error) throw r1.error;
-    var r2 = await supabaseClient.from('kmi_settings').upsert({ key: 'emailTestRecipient', value: recip });
+    var r2 = await kmiSettingPutForce('emailTestRecipient', recip);   // SETSYNC2
     if (r2.error) throw r2.error;
     _emailSettingsState.testMode = checked;
     _emailSettingsState.testRecipient = recip;
@@ -72598,7 +72854,7 @@ async function saveKickoffAccountingRecipients() {
   }
   var normalized = parts.join(', ');
   try {
-    var r = await supabaseClient.from('kmi_settings').upsert({ key: 'kickoffAccountingRecipients', value: normalized });
+    var r = await kmiSettingPutForce('kickoffAccountingRecipients', normalized);   // SETSYNC2
     if (r.error) throw r.error;
     _emailSettingsState.kickoffAccountingRecipients = normalized;
     show('success', parts.length ? 'Saved. ' + parts.length + ' accounting recipient' + (parts.length === 1 ? '' : 's') + ' will be CCd on Project Kickoff emails.' : 'Saved. No accounting recipients configured — kickoff emails will only go to the KMI team.');
