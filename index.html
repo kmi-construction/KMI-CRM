@@ -3116,7 +3116,7 @@ body.kai-open #kai-panel{display:flex}
   <div id="cash-body"></div>
 </div>
 
-<!-- FOREMAN BONUS (BONUS1) -->
+<!-- FOREMAN BONUS (BONUS1, FBONUS2) -->
 <div class="pg" id="pg-foreman-bonus">
   <style>
     #pg-foreman-bonus .fb-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:16px}
@@ -3155,6 +3155,11 @@ body.kai-open #kai-panel{display:flex}
     #pg-foreman-bonus .fb-tag.w{background:#FBF3DC;color:#6B5320}
     #pg-foreman-bonus .fb-tag.r{background:#FCEBEB;color:#A32D2D}
     #pg-foreman-bonus .fb-lnk{background:none;border:none;color:var(--kmi);font-size:12px;font-weight:600;cursor:pointer;text-decoration:underline;font-family:inherit;padding:2px 4px}
+    #pg-foreman-bonus .fb-filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+    #pg-foreman-bonus .fb-chip{min-height:30px;padding:0 12px;border-radius:15px;border:1px solid #ddd;background:#fff;color:#444;font-size:12px;cursor:pointer;font-family:inherit}
+    #pg-foreman-bonus .fb-chip.on{background:var(--kmi);border-color:var(--kmi);color:#fff;font-weight:600}
+    #pg-foreman-bonus .fb-thb{background:none;border:none;padding:0;font:inherit;color:inherit;text-transform:inherit;letter-spacing:inherit;cursor:pointer;white-space:nowrap}
+    #pg-foreman-bonus .fb-thb:hover{color:var(--kmi)}
     #pg-foreman-bonus .fb-foot{padding:10px 2px 0;font-size:11.5px;color:#5F6070;line-height:1.5}
     #pg-foreman-bonus .fb-empty{padding:40px 24px;text-align:center;color:#555;font-size:13.5px;line-height:1.6}
     #pg-foreman-bonus .btn:disabled{opacity:.45;cursor:not-allowed}
@@ -53992,7 +53997,7 @@ async function apChkCommit(){
 // built server-side from the chosen WIP month (kmi_wip_report) and the job
 // cost labor lines (fnd_job_cost_report, approved COs in, pending out), then
 // frozen on approval. Split balances carry into a later payment.
-var _fb = { newYear: null, year: null, period: null, years: {}, runs: [], run: null, lines: [], open: [], tab: 'run', view: 'job', busy: false, err: '', wipPe: null, loaded: false };
+var _fb = { shares: {}, sort: { k: 'adj_contract', d: -1 }, fsort: { k: 'paid', d: -1 }, q: '', fman: '', chip: 'all', sdraft: null, newYear: null, year: null, period: null, years: {}, runs: [], run: null, lines: [], open: [], tab: 'run', view: 'job', busy: false, err: '', wipPe: null, loaded: false };
 var _FB_PER = { jun: 'June', dec: 'December' };
 
 function _fbCan(){ return hasFull('foreman-bonus'); }
@@ -54069,6 +54074,13 @@ async function _fbLoad(){
     var o = await supabaseClient.from('kmi_bonus_open_balances').select('*').order('job_no');
     if (o.error) throw o.error;
     _fb.open = o.data || [];
+    _fb.shares = {};
+    var ids = _fb.lines.map(function(x){ return x.id; }).concat(_fb.open.map(function(x){ return x.line_id; }));
+    if (ids.length) {
+      var sh = await supabaseClient.from('kmi_bonus_line_shares').select('*').in('line_id', ids).order('sort_order');
+      if (sh.error) throw sh.error;
+      (sh.data || []).forEach(function(x){ (_fb.shares[x.line_id] = _fb.shares[x.line_id] || []).push(x); });
+    }
     if (_fb.run) _fb.wipPe = _fb.run.wip_period_end;
     else if (!_fb.wipPe || String(_fb.wipPe).slice(0, 4) !== String(_fb.year)) _fb.wipPe = _fb.period ? _fbDefaultWip(_fb.year, _fb.period) : null;
   } catch (e) { _fb.err = (e && e.message) || String(e); }
@@ -54076,7 +54088,7 @@ async function _fbLoad(){
 }
 
 function fbPickYear(v){ _fb.newYear = null; _fb.year = Number(v); _fb.period = null; _fb.wipPe = null; _fbLoad(); }
-function fbPickPeriod(p){ _fb.period = p; _fb.wipPe = null; _fbLoad(); }
+function fbPickPeriod(p){ _fb.sdraft = null; _fb.period = p; _fb.wipPe = null; _fbLoad(); }
 function fbPickWip(v){ _fb.wipPe = v; }
 function fbTab(t){ _fb.tab = t; if (t !== 'setup') _fb.newYear = null; _fbRender(); }
 function fbView(v){ _fb.view = v; _fbRender(); }
@@ -54211,23 +54223,273 @@ function fbNewYear(){
   _fbRender();
 }
 
+function _fbVisibleLinesAll(){ return _fbRows(); }
 function _fbRows(){
   var nw = _fb.lines.filter(function(l){ return l.line_type === 'new'; }).sort(function(a, b){ return _fbN(b.adj_contract) - _fbN(a.adj_contract) || String(a.job_no).localeCompare(String(b.job_no)); });
   var co = _fb.lines.filter(function(l){ return l.line_type === 'carryover'; }).sort(function(a, b){ return String(a.job_no).localeCompare(String(b.job_no)); });
   return nw.concat(co);
 }
-function _fbTotals(){
-  var t = { adj: 0, fin: 0, gp: 0, ery: 0, el: 0, bl: 0, al: 0, lv: 0, bonus: 0, paid: 0, carry: 0, n: 0, pw: 0 };
-  _fb.lines.forEach(function(l){
+function _fbSharesOf(l){
+  var s = _fb.shares[l.id];
+  if (s && s.length > 1) return s.map(function(x){ return { id: x.foreman_user_id, name: x.foreman_name || ('User ' + x.foreman_user_id), pct: _fbN(x.share_pct) }; });
+  return l.foreman_user_id != null ? [{ id: l.foreman_user_id, name: l.foreman_name || ('User ' + l.foreman_user_id), pct: 100 }] : [];
+}
+function _fbAlloc(amt, sh){
+  var a = Math.round(_fbN(amt)), out = sh.map(function(s){ return Math.round(a * s.pct / 100); });
+  var d = a - out.reduce(function(x, y){ return x + y; }, 0);
+  if (out.length) out[0] += d;
+  return out;
+}
+function _fbPctTxt(p){ var n = _fbN(p); return (Math.round(n * 100) / 100) + '%'; }
+function _fbNeedsForeman(l){ return (l.line_type === 'carryover' || l.included) && _fbN(l.bonus_calc) > 0 && !_fbSharesOf(l).length; }
+
+var _FB_COLS = [['job_no','Job #',0],['job_name','Job name',0],['foreman','Foreman',0],['pct_complete','% complete',1],['adj_contract','Adj. contract',1],
+  ['final_cost','Final cost (proj.)',1],['gross_profit','Gross profit',1],['gp_pct','GP %',1],['earned_ytd','Earned',1],['est_labor','Est. labor',1],
+  ['labor_budget','Labor budget',1],['actual_labor','Actual labor',1],['labor_var','Labor var.',1],['rev_share','Rev. share',1],['bonus_calc','Bonus',1],
+  ['paid_amount','Paid',1],['carry','Carry fwd',1]];
+var _FB_FCOLS = [['name','Foreman',0],['jobs','Jobs',0],['adj','Adj. contract',1],['ery','Earned',1],['gp','Gross profit',1],['gpp','GP %',1],
+  ['lv','Labor var.',1],['bonus','Bonus',1],['paid','Paid',1],['carry','Carry fwd',1]];
+var _FB_CHIPS = [['all','All'],['inc','Included'],['exc','Excluded'],['split','Split payments'],['needs','Needs foreman'],['carried','Carried balances']];
+
+function _fbSortVal(l, k){
+  if (k === 'foreman') { var s = _fbSharesOf(l); return s.length ? s[0].name : ''; }
+  if (k === 'carry') return l.paid_set ? _fbN(l.bonus_calc) - _fbN(l.paid_amount) : 0;
+  if (k === 'job_no' || k === 'job_name') return String(l[k] || '');
+  if (k === 'rev_share' && l.line_type === 'carryover') return -1;
+  return _fbN(l[k]);
+}
+function _fbCmp(a, b, d){ var c = (typeof a === 'string') ? a.localeCompare(b, 'en-US', { numeric: true }) : (a - b); return c * d; }
+function _fbChipMatch(l, chip){
+  var co = l.line_type === 'carryover';
+  if (chip === 'inc') return !co && l.included;
+  if (chip === 'exc') return !co && !l.included;
+  if (chip === 'split') return !!l.paid_set;
+  if (chip === 'needs') return _fbNeedsForeman(l);
+  if (chip === 'carried') return co;
+  return true;
+}
+function _fbVisibleLines(){
+  var q = String(_fb.q || '').toLowerCase().trim(), fm = _fb.fman;
+  var vis = _fb.lines.filter(function(l){
+    if (q && (String(l.job_no) + ' ' + String(l.job_name || '')).toLowerCase().indexOf(q) < 0) return false;
+    if (fm && !_fbSharesOf(l).some(function(s){ return String(s.id) === String(fm); })) return false;
+    return _fbChipMatch(l, _fb.chip);
+  });
+  var k = _fb.sort.k, d = _fb.sort.d;
+  vis.sort(function(a, b){
+    var c = _fbCmp(_fbSortVal(a, k), _fbSortVal(b, k), d);
+    return c || String(a.job_no).localeCompare(String(b.job_no)) || (a.line_type < b.line_type ? -1 : 1);
+  });
+  return vis;
+}
+function fbSort(k){
+  var on = _fb.sort.k === k, col = _FB_COLS.filter(function(c){ return c[0] === k; })[0];
+  _fb.sort = { k: k, d: on ? -_fb.sort.d : (col && col[2] ? -1 : 1) };
+  var el = g('fb-tbl'); if (el) el.innerHTML = _fbJobTable(); else _fbRender();
+}
+function fbFSort(k){
+  var on = _fb.fsort.k === k, col = _FB_FCOLS.filter(function(c){ return c[0] === k; })[0];
+  _fb.fsort = { k: k, d: on ? -_fb.fsort.d : (col && col[2] ? -1 : 1) };
+  _fbRender();
+}
+function fbFilter(k, v){ _fb[k] = v; var el = g('fb-tbl'); if (el) el.innerHTML = _fbJobTable(); else _fbRender(); }
+function _fbTh(cols, cur, fnName){
+  return cols.map(function(c){
+    var on = cur.k === c[0];
+    return '<th class="' + (c[2] ? '' : 'l') + '" aria-sort="' + (on ? (cur.d < 0 ? 'descending' : 'ascending') : 'none') + '"><button type="button" class="fb-thb" onclick="' + fnName + '(\'' + c[0] + '\')">' +
+      _fbEsc(c[0] === 'earned_ytd' || c[0] === 'ery' ? 'Earned ' + _fb.year : c[0] === 'paid_amount' || c[0] === 'paid' ? (_fb.run ? 'Paid ' + _fbKeyLabel(_fb.run.run_key) : 'Paid') : c[1]) +
+      (on ? (cur.d < 0 ? ' ▼' : ' ▲') : '') + '</button></th>';
+  }).join('');
+}
+
+function _fbRunHtml(run, draft, can){
+  if (!_fb.years[_fb.year]) return '<div class="card fb-empty">' + _fb.year + ' is not set up yet. Enter its revenue goal and pool in Bonus setup.</div>';
+  if (!_fb.period) return '<div class="card fb-empty">No payment dates are turned on for ' + _fb.year + '. Turn on June or December in Bonus setup.</div>';
+  if (!run) return '<div class="card fb-empty">No ' + _FB_PER[_fb.period] + ' ' + _fb.year + ' payment yet.' +
+    (can ? '<br>Pick the WIP month above and click <b>Build payment</b>.' : '') + '</div>';
+  if (!_fb.lines.length) return '<div class="card fb-empty">No jobs with ' + _fb.year + ' revenue in the ' + _fbEsc(_fbMonLabel(run.wip_period_end)) + ' WIP.</div>';
+  var h = '<div class="card" style="padding:14px 16px">' +
+    '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px">' +
+    '<span class="ct">Bonus by ' + (_fb.view === 'job' ? 'project' : 'foreman') + '</span>' +
+    '<span><button type="button" class="fb-seg' + (_fb.view === 'job' ? ' on' : '') + '" style="border-radius:6px 0 0 6px" onclick="fbView(\'job\')">By job</button>' +
+    '<button type="button" class="fb-seg' + (_fb.view === 'fore' ? ' on' : '') + '" style="border-radius:0 6px 6px 0;border-left:none" onclick="fbView(\'fore\')">By foreman</button></span></div>';
+  if (_fb.view === 'fore') return h + _fbForemanHtml() + '</div>';
+  var fms = {}, fl = [];
+  _fb.lines.forEach(function(l){ _fbSharesOf(l).forEach(function(s){ if (!fms[String(s.id)]) { fms[String(s.id)] = 1; fl.push(s); } }); });
+  fl.sort(function(a, b){ return a.name.localeCompare(b.name); });
+  if (_fb.fman && !fms[String(_fb.fman)]) _fb.fman = '';
+  h += '<div class="fb-filters">' +
+    '<input type="search" class="fb-in" style="width:220px" placeholder="Search job # or name" value="' + _fbEsc(_fb.q) + '" oninput="fbFilter(\'q\',this.value)" aria-label="Search jobs">' +
+    '<select class="fb-sel" onchange="fbFilter(\'fman\',this.value)" aria-label="Filter by foreman"><option value="">All foremen</option>' +
+    fl.map(function(s){ return '<option value="' + _fbEsc(s.id) + '"' + (String(s.id) === String(_fb.fman) ? ' selected' : '') + '>' + _fbEsc(s.name) + '</option>'; }).join('') + '</select></div>';
+  return h + '<div id="fb-tbl">' + _fbJobTable() + '</div></div>';
+}
+
+function _fbJobTable(){
+  var run = _fb.run; if (!run) return '';
+  var draft = run.status === 'draft', edit = draft && _fbCan(), fm = _fbForemen();
+  var vis = _fbVisibleLines(), t = _fbTotals(vis);
+  var h = '<div class="fb-filters" style="margin-top:-4px">' + _FB_CHIPS.map(function(c){
+      var n = _fb.lines.filter(function(l){ return _fbChipMatch(l, c[0]); }).length;
+      return '<button type="button" class="fb-chip' + (_fb.chip === c[0] ? ' on' : '') + '" onclick="fbFilter(\'chip\',\'' + c[0] + '\')" aria-pressed="' + (_fb.chip === c[0]) + '">' + c[1] + ' (' + n + ')</button>';
+    }).join('') +
+    '<span style="margin-left:auto;font-size:12px;color:#5F6070">Showing ' + vis.length + ' of ' + _fb.lines.length + ' jobs</span></div>';
+  h += '<div class="fb-scroll"><table class="fb-t"><thead><tr><th class="l">Incl.</th>' + _fbTh(_FB_COLS, _fb.sort, 'fbSort') + '<th class="l"></th></tr></thead><tbody>';
+  vis.forEach(function(l){
+    var isCo = l.line_type === 'carryover', on = isCo || l.included, carry = l.paid_set ? _fbN(l.bonus_calc) - _fbN(l.paid_amount) : 0;
+    var sh = _fbSharesOf(l), multi = sh.length > 1, fcell;
+    if (multi) {
+      var txt = sh.map(function(s){ return _fbEsc(s.name) + ' ' + _fbPctTxt(s.pct); }).join(' · ');
+      fcell = edit ? '<button type="button" class="fb-lnk" style="text-decoration:none;text-align:left;padding:0" onclick="fbSharesOpen(' + l.id + ')"><b>' + sh.length + ' foremen</b><br><span style="font-weight:400;color:#5F6070;font-size:11px">' + txt + '</span></button>'
+        : '<b>' + sh.length + ' foremen</b><br><span style="color:#5F6070;font-size:11px">' + txt + '</span>';
+    } else if (edit) {
+      var opts = {}, list = [];
+      (Array.isArray(l.foreman_choices) ? l.foreman_choices : []).concat(fm).forEach(function(c){ if (c && c.id != null && !opts[String(c.id)]) { opts[String(c.id)] = 1; list.push(c); } });
+      if (l.foreman_user_id != null && !opts[String(l.foreman_user_id)]) list.push({ id: l.foreman_user_id, name: l.foreman_name || ('User ' + l.foreman_user_id) });
+      fcell = '<select class="fb-sel" style="padding:3px 6px;font-size:12px' + (_fbNeedsForeman(l) ? ';border-color:#E24B4A' : '') + '" onchange="fbSetForeman(' + l.id + ',this.value)" aria-label="Foreman for ' + _fbEsc(l.job_no) + '">' +
+        '<option value="">' + (l.foreman_user_id == null ? '— pick foreman —' : '— none —') + '</option>' +
+        list.map(function(c){ return '<option value="' + _fbEsc(c.id) + '"' + (String(c.id) === String(l.foreman_user_id) ? ' selected' : '') + '>' + _fbEsc(c.name) + '</option>'; }).join('') + '</select>' +
+        (on ? ' <button type="button" class="fb-lnk" onclick="fbSharesOpen(' + l.id + ')" aria-label="Split ' + _fbEsc(l.job_no) + ' between foremen">+ foreman</button>' : '');
+    } else fcell = l.foreman_name ? _fbEsc(l.foreman_name) : '<span class="fb-tag r" style="margin-left:0">No foreman</span>';
+    h += '<tr class="' + (isCo ? 'co' : (on ? '' : 'off')) + '">' +
+      '<td class="l">' + (isCo ? '—' : '<input type="checkbox"' + (l.included ? ' checked' : '') + (edit ? '' : ' disabled') +
+        ' onchange="fbToggleInc(' + l.id + ',this.checked)" aria-label="Include ' + _fbEsc(l.job_no) + '" style="width:16px;height:16px;accent-color:var(--kmi)">') + '</td>' +
+      '<td class="l" style="font-weight:600">' + _fbEsc(l.job_no) + '</td>' +
+      '<td class="l">' + _fbEsc(l.job_name) + (isCo ? '<span class="fb-tag w">' + _fbEsc(_fbNote(l.note) || 'Carried balance') + '</span>' : (_fbN(l.pct_complete) < 0.9999 ? '<span class="fb-tag">In progress</span>' : '')) + '</td>' +
+      '<td class="l">' + fcell + '</td>' +
+      '<td>' + _fbP(l.pct_complete) + '</td><td>' + _fbM(l.adj_contract) + '</td><td>' + _fbM(l.final_cost) + '</td><td>' + _fbM(l.gross_profit) + '</td>' +
+      '<td>' + _fbP(l.gp_pct) + '</td><td>' + _fbM(l.earned_ytd) + '</td><td>' + _fbM(l.est_labor) + '</td><td>' + _fbM(l.labor_budget) + '</td>' +
+      '<td>' + _fbM(l.actual_labor) + '</td><td class="' + (_fbN(l.labor_var) >= 0 ? 'pos' : 'neg') + '">' + _fbV(l.labor_var) + '</td>' +
+      '<td>' + (isCo || !on ? '—' : _fbP(l.rev_share)) + '</td><td style="font-weight:600">' + (on ? _fbM(l.bonus_calc) : '—') + '</td>' +
+      '<td class="paid">' + (on ? _fbM(l.paid_amount) : '—') + '</td>' +
+      '<td class="carry">' + (carry > 0 ? _fbM(carry) : '—') + '</td>' +
+      '<td class="l">' + (l.paid_set ? '<span class="fb-tag w" style="margin-left:0">Split · ' + _fbKeyLabel(l.carry_to) + '</span>' : '') +
+        (edit && on && _fbN(l.bonus_calc) > 0 ? '<button type="button" class="fb-lnk" onclick="fbSplitOpen(' + l.id + ')">' + (l.paid_set ? 'Edit split' : 'Split…') + '</button>' : '') + '</td></tr>';
+  });
+  if (!vis.length) h += '<tr><td class="l" colspan="19" style="padding:18px 10px;color:#5F6070">No jobs match these filters.</td></tr>';
+  h += '<tr class="tot"><td class="l"></td><td class="l" colspan="3">Totals · ' + t.n + ' included shown</td><td>' + (t.adj ? _fbP(t.pw / t.adj) : '—') + '</td>' +
+    '<td>' + _fbM(t.adj) + '</td><td>' + _fbM(t.fin) + '</td><td>' + _fbM(t.gp) + '</td><td>' + (t.adj ? _fbP(t.gp / t.adj) : '—') + '</td>' +
+    '<td>' + _fbM(t.ery) + '</td><td>' + _fbM(t.el) + '</td><td>' + _fbM(t.bl) + '</td><td>' + _fbM(t.al) + '</td>' +
+    '<td class="' + (t.lv >= 0 ? 'pos' : 'neg') + '">' + _fbV(t.lv) + '</td><td>' + _fbP(t.share) + '</td>' +
+    '<td>' + _fbM(t.bonus) + '</td><td class="paid">' + _fbM(t.paid) + '</td><td class="carry">' + (t.carry > 0 ? _fbM(t.carry) : '—') + '</td><td></td></tr>';
+  h += '</tbody></table></div>' +
+    '<div class="fb-foot">Click a column header to sort. Totals add up the jobs showing. From the ' + _fbEsc(_fbMonLabel(run.wip_period_end)) + ' WIP' + (run.built_at ? ', built ' + new Date(run.built_at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '') + '. ' +
+    'Bonus = pool × (adjusted contract ÷ total of included projects), whole dollars. Adjusted contract and est. labor include approved change orders; pending COs are left out. ' +
+    'Final cost is the WIP projected cost. Labor budget = % complete × est. labor; labor variance = labor budget − actual labor (Labor Cost + Winter Protection Labor), shown for information only. ' +
+    'A job split between foremen is divided by their percentages, including what is paid now and any carried balance.</div>';
+  return h;
+}
+
+function _fbTotals(lines){
+  var t = { adj: 0, fin: 0, gp: 0, ery: 0, el: 0, bl: 0, al: 0, lv: 0, bonus: 0, paid: 0, carry: 0, n: 0, pw: 0, share: 0 };
+  (lines || _fb.lines).forEach(function(l){
     if (l.line_type === 'new' && l.included) {
       t.n++; t.adj += _fbN(l.adj_contract); t.fin += _fbN(l.final_cost); t.gp += _fbN(l.gross_profit); t.ery += _fbN(l.earned_ytd);
       t.el += _fbN(l.est_labor); t.bl += _fbN(l.labor_budget); t.al += _fbN(l.actual_labor); t.lv += _fbN(l.labor_var);
-      t.pw += _fbN(l.pct_complete) * _fbN(l.adj_contract);
+      t.pw += _fbN(l.pct_complete) * _fbN(l.adj_contract); t.share += _fbN(l.rev_share);
     }
-    t.bonus += _fbN(l.bonus_calc); t.paid += _fbN(l.paid_amount);
-    if (l.paid_set) t.carry += _fbN(l.bonus_calc) - _fbN(l.paid_amount);
+    if (l.line_type === 'carryover' || l.included) {
+      t.bonus += _fbN(l.bonus_calc); t.paid += _fbN(l.paid_amount);
+      if (l.paid_set) t.carry += _fbN(l.bonus_calc) - _fbN(l.paid_amount);
+    }
   });
   return t;
+}
+
+function _fbForemanRows(){
+  var m = {};
+  _fb.lines.forEach(function(l){
+    if (l.line_type === 'new' && !l.included) return;
+    var sh = _fbSharesOf(l); if (!sh.length) sh = [{ id: '', name: '(no foreman)', pct: 100 }];
+    var carry = l.paid_set ? _fbN(l.bonus_calc) - _fbN(l.paid_amount) : 0;
+    var aB = _fbAlloc(l.bonus_calc, sh), aP = _fbAlloc(l.paid_amount, sh), aC = _fbAlloc(carry, sh);
+    sh.forEach(function(s, i){
+      var k = String(s.id) + '|' + s.name, o = m[k] || (m[k] = { name: s.name, jobs: [], adj: 0, ery: 0, gp: 0, lv: 0, bonus: 0, paid: 0, carry: 0 });
+      var f = s.pct / 100;
+      o.jobs.push(l.job_no + (l.line_type === 'carryover' ? '*' : '') + (sh.length > 1 ? ' (' + _fbPctTxt(s.pct) + ')' : ''));
+      if (l.line_type === 'new') { o.adj += _fbN(l.adj_contract) * f; o.ery += _fbN(l.earned_ytd) * f; o.gp += _fbN(l.gross_profit) * f; o.lv += _fbN(l.labor_var) * f; }
+      o.bonus += aB[i]; o.paid += aP[i]; o.carry += aC[i];
+    });
+  });
+  return Object.keys(m).map(function(k){ var o = m[k]; o.gpp = o.adj ? o.gp / o.adj : 0; return o; });
+}
+
+function _fbForemanHtml(){
+  var rows = _fbForemanRows(), k = _fb.fsort.k, d = _fb.fsort.d;
+  rows.sort(function(a, b){ return _fbCmp(k === 'name' ? a.name : k === 'jobs' ? a.jobs.join(', ') : a[k], k === 'name' ? b.name : k === 'jobs' ? b.jobs.join(', ') : b[k], d) || a.name.localeCompare(b.name); });
+  var t = { adj: 0, ery: 0, gp: 0, lv: 0, bonus: 0, paid: 0, carry: 0 };
+  rows.forEach(function(o){ ['adj','ery','gp','lv','bonus','paid','carry'].forEach(function(x){ t[x] += o[x]; }); });
+  var h = '<div class="fb-scroll"><table class="fb-t"><thead><tr>' + _fbTh(_FB_FCOLS, _fb.fsort, 'fbFSort') + '</tr></thead><tbody>';
+  rows.forEach(function(o){
+    h += '<tr><td class="l" style="font-weight:600">' + _fbEsc(o.name) + '</td><td class="l" style="white-space:normal;min-width:180px">' + _fbEsc(o.jobs.join(', ')) + '</td><td>' + _fbM(o.adj) + '</td><td>' + _fbM(o.ery) + '</td>' +
+      '<td>' + _fbM(o.gp) + '</td><td>' + (o.adj ? _fbP(o.gpp) : '—') + '</td><td class="' + (o.lv >= 0 ? 'pos' : 'neg') + '">' + _fbV(o.lv) + '</td>' +
+      '<td style="font-weight:600">' + _fbM(o.bonus) + '</td><td class="paid">' + _fbM(o.paid) + '</td><td class="carry">' + (o.carry > 0 ? _fbM(o.carry) : '—') + '</td></tr>';
+  });
+  h += '<tr class="tot"><td class="l" colspan="2">Totals</td><td>' + _fbM(t.adj) + '</td><td>' + _fbM(t.ery) + '</td><td>' + _fbM(t.gp) + '</td><td>' + (t.adj ? _fbP(t.gp / t.adj) : '—') + '</td>' +
+    '<td class="' + (t.lv >= 0 ? 'pos' : 'neg') + '">' + _fbV(t.lv) + '</td><td>' + _fbM(t.bonus) + '</td><td class="paid">' + _fbM(t.paid) + '</td><td class="carry">' + (t.carry > 0 ? _fbM(t.carry) : '—') + '</td></tr>';
+  return h + '</tbody></table></div><div class="fb-foot">One line per foreman for payroll. A job split between foremen is divided by their percentages (whole dollars; any leftover dollar to the first foreman listed). * = balance carried from an earlier payment.</div>';
+}
+
+function fbSharesOpen(id){
+  var ln = _fb.lines.filter(function(x){ return x.id === id; })[0]; if (!ln) return;
+  var sh = _fbSharesOf(ln);
+  _fb.sdraft = { id: id, rows: sh.length > 1 ? sh.map(function(s){ return { id: String(s.id), pct: s.pct }; })
+    : [{ id: sh.length ? String(sh[0].id) : '', pct: 50 }, { id: '', pct: 50 }] };
+  _fbShDraw();
+}
+function _fbShDraw(){
+  var dr = _fb.sdraft; if (!dr) return;
+  var ln = _fb.lines.filter(function(x){ return x.id === dr.id; })[0]; if (!ln) return;
+  var opts = {}, list = [];
+  (Array.isArray(ln.foreman_choices) ? ln.foreman_choices : []).concat(_fbForemen()).concat(_fbSharesOf(ln)).forEach(function(c){ if (c && c.id != null && c.id !== '' && !opts[String(c.id)]) { opts[String(c.id)] = 1; list.push(c); } });
+  list.sort(function(a, b){ return String(a.name).localeCompare(String(b.name)); });
+  var tot = dr.rows.reduce(function(a, r){ return a + _fbN(r.pct); }, 0), ok = Math.abs(tot - 100) < 0.01;
+  var amts = _fbAlloc(ln.bonus_calc, dr.rows.map(function(r){ return { pct: _fbN(r.pct) }; }));
+  var grid = 'display:grid;grid-template-columns:minmax(0,1fr) 84px 90px 34px;gap:8px;align-items:center';
+  var h = '<div style="padding:4px 2px;min-width:360px;max-width:520px">' +
+    '<div style="font-size:16px;font-weight:600">Foremen on this job</div>' +
+    '<div style="font-size:13px;color:#555;margin:3px 0 14px">' + _fbEsc(ln.job_no) + ' · ' + _fbEsc(ln.job_name) + ' · bonus ' + _fbM(ln.bonus_calc) + '</div>' +
+    '<div style="' + grid + ';font-size:11px;color:#5F6070;text-transform:uppercase;letter-spacing:.5px;margin-bottom:6px"><span>Foreman</span><span style="text-align:right">Share %</span><span style="text-align:right">Bonus</span><span></span></div>';
+  dr.rows.forEach(function(r, i){
+    h += '<div style="' + grid + ';margin-bottom:8px">' +
+      '<select class="fb-sel" style="padding:6px 8px;border:1px solid #ccc;border-radius:6px;font-size:13px;font-family:inherit" onchange="fbShSet(' + i + ',\'id\',this.value)" aria-label="Foreman ' + (i + 1) + '">' +
+        '<option value="">— pick foreman —</option>' + list.map(function(c){ return '<option value="' + _fbEsc(c.id) + '"' + (String(c.id) === String(r.id) ? ' selected' : '') + '>' + _fbEsc(c.name) + '</option>'; }).join('') + '</select>' +
+      '<input type="number" min="0" max="100" step="0.01" value="' + _fbEsc(r.pct) + '" onchange="fbShSet(' + i + ',\'pct\',this.value)" aria-label="Share percent ' + (i + 1) + '" style="padding:6px 8px;border:1px solid #ccc;border-radius:6px;font-size:13px;text-align:right">' +
+      '<span style="text-align:right;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums">' + _fbM(amts[i] || 0) + '</span>' +
+      (dr.rows.length > 1 ? '<button type="button" class="btn btn-sm" onclick="fbShDel(' + i + ')" aria-label="Remove foreman ' + (i + 1) + '">×</button>' : '<span></span>') + '</div>';
+  });
+  h += '<div style="display:flex;gap:6px;align-items:center;margin-top:4px">' +
+      '<button type="button" class="btn btn-sm" onclick="fbShAdd()">+ Add foreman</button>' +
+      '<button type="button" class="btn btn-sm" onclick="fbShEven()">Split evenly</button>' +
+      '<span style="margin-left:auto;font-size:13px">Total <b style="color:' + (ok ? '#2F5A0C' : '#A32D2D') + '">' + _fbPctTxt(tot) + '</b></span></div>' +
+    (ok || dr.rows.length < 2 ? '' : '<div style="font-size:12px;color:#A32D2D;margin-top:8px">Shares must add up to 100%.</div>') +
+    '<div style="font-size:12px;color:#555;margin-top:10px;line-height:1.45">Paid now and any carried balance follow the same percentages. Whole dollars; any leftover dollar goes to the first foreman. Leave one foreman to undo the split.</div>' +
+    '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">' +
+      '<button type="button" class="btn" onclick="_fb.sdraft=null;closeModal()">Cancel</button>' +
+      '<button type="button" class="btn btn-p" onclick="fbShSave()">Save</button></div></div>';
+  showModal(h);
+}
+function fbShSet(i, f, v){ var r = _fb.sdraft && _fb.sdraft.rows[i]; if (!r) return; r[f] = f === 'pct' ? (v === '' ? '' : Number(v)) : v; _fbShDraw(); }
+function fbShAdd(){ if (!_fb.sdraft) return; _fb.sdraft.rows.push({ id: '', pct: 0 }); _fbShDraw(); }
+function fbShDel(i){ if (!_fb.sdraft) return; _fb.sdraft.rows.splice(i, 1); _fbShDraw(); }
+function fbShEven(){
+  if (!_fb.sdraft) return;
+  var n = _fb.sdraft.rows.length, base = Math.floor(10000 / n) / 100, rem = Math.round((100 - base * n) * 100) / 100;
+  _fb.sdraft.rows.forEach(function(r, i){ r.pct = i === 0 ? Math.round((base + rem) * 100) / 100 : base; });
+  _fbShDraw();
+}
+function fbShSave(){
+  var dr = _fb.sdraft; if (!dr) return;
+  var rows = dr.rows.filter(function(r){ return r.id !== '' && _fbN(r.pct) > 0; });
+  var seen = {};
+  for (var i = 0; i < rows.length; i++) { if (seen[rows[i].id]) { showToast('A foreman is listed twice.', 'error'); return; } seen[rows[i].id] = 1; }
+  if (rows.length > 1) {
+    var tot = rows.reduce(function(a, r){ return a + _fbN(r.pct); }, 0);
+    if (Math.abs(tot - 100) > 0.01) { showToast('Shares must add up to 100%.', 'error'); return; }
+  }
+  var payload = rows.map(function(r){ return { user_id: Number(r.id), pct: rows.length > 1 ? _fbN(r.pct) : 100 }; });
+  _fb.sdraft = null; closeModal();
+  _fbRpc('kmi_bonus_set_shares', { p_line_id: dr.id, p_shares: payload }, rows.length > 1 ? 'Bonus split between ' + rows.length + ' foremen.' : 'Foreman saved.');
 }
 
 function _fbRender(){
@@ -54297,87 +54559,6 @@ function _fbRender(){
   body.innerHTML = b;
 }
 
-function _fbRunHtml(run, draft, can){
-  if (!_fb.years[_fb.year]) return '<div class="card fb-empty">' + _fb.year + ' is not set up yet. Enter its revenue goal and pool in Bonus setup.</div>';
-  if (!_fb.period) return '<div class="card fb-empty">No payment dates are turned on for ' + _fb.year + '. Turn on June or December in Bonus setup.</div>';
-  if (!run) return '<div class="card fb-empty">No ' + _FB_PER[_fb.period] + ' ' + _fb.year + ' payment yet.' +
-    (can ? '<br>Pick the WIP month above and click <b>Build payment</b>.' : '') + '</div>';
-  if (!_fb.lines.length) return '<div class="card fb-empty">No jobs with ' + _fb.year + ' revenue in the ' + _fbEsc(_fbMonLabel(run.wip_period_end)) + ' WIP.</div>';
-  var edit = draft && can, payLbl = 'Paid ' + _fbKeyLabel(run.run_key);
-  var h = '<div class="card" style="padding:14px 16px">' +
-    '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px">' +
-    '<span class="ct">Bonus by ' + (_fb.view === 'job' ? 'project' : 'foreman') + '</span>' +
-    '<span><button type="button" class="fb-seg' + (_fb.view === 'job' ? ' on' : '') + '" style="border-radius:6px 0 0 6px" onclick="fbView(\'job\')">By job</button>' +
-    '<button type="button" class="fb-seg' + (_fb.view === 'fore' ? ' on' : '') + '" style="border-radius:0 6px 6px 0;border-left:none" onclick="fbView(\'fore\')">By foreman</button></span></div>';
-  if (_fb.view === 'fore') return h + _fbForemanHtml(payLbl) + '</div>';
-
-  var t = _fbTotals(), fm = _fbForemen();
-  h += '<div class="fb-scroll"><table class="fb-t"><thead><tr>' +
-    '<th class="l">Incl.</th><th class="l">Job #</th><th class="l">Job name</th><th class="l">Foreman</th><th>% complete</th><th>Adj. contract</th>' +
-    '<th>Final cost (proj.)</th><th>Gross profit</th><th>GP %</th><th>Earned ' + _fb.year + '</th><th>Est. labor</th><th>Labor budget</th>' +
-    '<th>Actual labor</th><th>Labor var.</th><th>Rev. share</th><th>Bonus</th><th>' + payLbl + '</th><th>Carry fwd</th><th class="l"></th></tr></thead><tbody>';
-  _fbRows().forEach(function(l){
-    var isCo = l.line_type === 'carryover', on = isCo || l.included, carry = l.paid_set ? _fbN(l.bonus_calc) - _fbN(l.paid_amount) : 0;
-    var fcell;
-    if (edit) {
-      var opts = {}, list = [];
-      (Array.isArray(l.foreman_choices) ? l.foreman_choices : []).concat(fm).forEach(function(c){ if (c && c.id != null && !opts[String(c.id)]) { opts[String(c.id)] = 1; list.push(c); } });
-      if (l.foreman_user_id != null && !opts[String(l.foreman_user_id)]) list.push({ id: l.foreman_user_id, name: l.foreman_name || ('User ' + l.foreman_user_id) });
-      fcell = '<select class="fb-sel" style="padding:3px 6px;font-size:12px' + (l.foreman_user_id == null && on ? ';border-color:#E24B4A' : '') + '" onchange="fbSetForeman(' + l.id + ',this.value)" aria-label="Foreman for ' + _fbEsc(l.job_no) + '">' +
-        '<option value="">' + (l.foreman_user_id == null ? '— pick foreman —' : '— none —') + '</option>' +
-        list.map(function(c){ return '<option value="' + _fbEsc(c.id) + '"' + (String(c.id) === String(l.foreman_user_id) ? ' selected' : '') + '>' + _fbEsc(c.name) + '</option>'; }).join('') + '</select>';
-    } else fcell = l.foreman_name ? _fbEsc(l.foreman_name) : '<span class="fb-tag r">No foreman</span>';
-    h += '<tr class="' + (isCo ? 'co' : (on ? '' : 'off')) + '">' +
-      '<td class="l">' + (isCo ? '—' : '<input type="checkbox"' + (l.included ? ' checked' : '') + (edit ? '' : ' disabled') +
-        ' onchange="fbToggleInc(' + l.id + ',this.checked)" aria-label="Include ' + _fbEsc(l.job_no) + '" style="width:16px;height:16px;accent-color:var(--kmi)">') + '</td>' +
-      '<td class="l" style="font-weight:600">' + _fbEsc(l.job_no) + '</td>' +
-      '<td class="l">' + _fbEsc(l.job_name) + (isCo ? '<span class="fb-tag w">' + _fbEsc(_fbNote(l.note) || 'Carried balance') + '</span>' : (_fbN(l.pct_complete) < 0.9999 ? '<span class="fb-tag">In progress</span>' : '')) + '</td>' +
-      '<td class="l">' + fcell + '</td>' +
-      '<td>' + _fbP(l.pct_complete) + '</td><td>' + _fbM(l.adj_contract) + '</td><td>' + _fbM(l.final_cost) + '</td><td>' + _fbM(l.gross_profit) + '</td>' +
-      '<td>' + _fbP(l.gp_pct) + '</td><td>' + _fbM(l.earned_ytd) + '</td><td>' + _fbM(l.est_labor) + '</td><td>' + _fbM(l.labor_budget) + '</td>' +
-      '<td>' + _fbM(l.actual_labor) + '</td><td class="' + (_fbN(l.labor_var) >= 0 ? 'pos' : 'neg') + '">' + _fbV(l.labor_var) + '</td>' +
-      '<td>' + (isCo || !on ? '—' : _fbP(l.rev_share)) + '</td><td style="font-weight:600">' + (on ? _fbM(l.bonus_calc) : '—') + '</td>' +
-      '<td class="paid">' + (on ? _fbM(l.paid_amount) : '—') + '</td>' +
-      '<td class="carry">' + (carry > 0 ? _fbM(carry) : '—') + '</td>' +
-      '<td class="l">' + (l.paid_set ? '<span class="fb-tag w" style="margin-left:0">Split · ' + _fbKeyLabel(l.carry_to) + '</span>' : '') +
-        (edit && on && _fbN(l.bonus_calc) > 0 ? '<button type="button" class="fb-lnk" onclick="fbSplitOpen(' + l.id + ')">' + (l.paid_set ? 'Edit split' : 'Split…') + '</button>' : '') + '</td></tr>';
-  });
-  h += '<tr class="tot"><td class="l"></td><td class="l" colspan="3">Totals · ' + t.n + ' projects</td><td>' + (t.adj ? _fbP(t.pw / t.adj) : '—') + '</td>' +
-    '<td>' + _fbM(t.adj) + '</td><td>' + _fbM(t.fin) + '</td><td>' + _fbM(t.gp) + '</td><td>' + (t.adj ? _fbP(t.gp / t.adj) : '—') + '</td>' +
-    '<td>' + _fbM(t.ery) + '</td><td>' + _fbM(t.el) + '</td><td>' + _fbM(t.bl) + '</td><td>' + _fbM(t.al) + '</td>' +
-    '<td class="' + (t.lv >= 0 ? 'pos' : 'neg') + '">' + _fbV(t.lv) + '</td><td>' + (t.n ? '100.0%' : '—') + '</td>' +
-    '<td>' + _fbM(t.bonus) + '</td><td class="paid">' + _fbM(t.paid) + '</td><td class="carry">' + (t.carry > 0 ? _fbM(t.carry) : '—') + '</td><td></td></tr>';
-  h += '</tbody></table></div>' +
-    '<div class="fb-foot">From the ' + _fbEsc(_fbMonLabel(run.wip_period_end)) + ' WIP' + (run.built_at ? ', built ' + new Date(run.built_at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '') + '. ' +
-    'Bonus = pool × (adjusted contract ÷ total of included projects), whole dollars. Adjusted contract and est. labor include approved change orders; pending COs are left out. ' +
-    'Final cost is the WIP projected cost. Labor budget = % complete × est. labor; labor variance = labor budget − actual labor (Labor Cost + Winter Protection Labor), shown for information only.</div></div>';
-  return h;
-}
-
-function _fbForemanHtml(payLbl){
-  var m = {};
-  _fb.lines.forEach(function(l){
-    if (l.line_type === 'new' && !l.included) return;
-    var k = l.foreman_name || '(no foreman)';
-    var o = m[k] || (m[k] = { name: k, jobs: [], adj: 0, ery: 0, gp: 0, lv: 0, bonus: 0, paid: 0, carry: 0 });
-    o.jobs.push(l.job_no + (l.line_type === 'carryover' ? '*' : ''));
-    if (l.line_type === 'new') { o.adj += _fbN(l.adj_contract); o.ery += _fbN(l.earned_ytd); o.gp += _fbN(l.gross_profit); o.lv += _fbN(l.labor_var); }
-    o.bonus += _fbN(l.bonus_calc); o.paid += _fbN(l.paid_amount);
-    if (l.paid_set) o.carry += _fbN(l.bonus_calc) - _fbN(l.paid_amount);
-  });
-  var rows = Object.keys(m).map(function(k){ return m[k]; }).sort(function(a, b){ return b.paid - a.paid; }), t = _fbTotals();
-  var h = '<div class="fb-scroll"><table class="fb-t"><thead><tr><th class="l">Foreman</th><th class="l">Jobs</th><th>Adj. contract</th><th>Earned ' + _fb.year + '</th>' +
-    '<th>Gross profit</th><th>GP %</th><th>Labor var.</th><th>Bonus</th><th>' + payLbl + '</th><th>Carry fwd</th></tr></thead><tbody>';
-  rows.forEach(function(o){
-    h += '<tr><td class="l" style="font-weight:600">' + _fbEsc(o.name) + '</td><td class="l">' + _fbEsc(o.jobs.join(', ')) + '</td><td>' + _fbM(o.adj) + '</td><td>' + _fbM(o.ery) + '</td>' +
-      '<td>' + _fbM(o.gp) + '</td><td>' + (o.adj ? _fbP(o.gp / o.adj) : '—') + '</td><td class="' + (o.lv >= 0 ? 'pos' : 'neg') + '">' + _fbV(o.lv) + '</td>' +
-      '<td style="font-weight:600">' + _fbM(o.bonus) + '</td><td class="paid">' + _fbM(o.paid) + '</td><td class="carry">' + (o.carry > 0 ? _fbM(o.carry) : '—') + '</td></tr>';
-  });
-  h += '<tr class="tot"><td class="l" colspan="2">Totals</td><td>' + _fbM(t.adj) + '</td><td>' + _fbM(t.ery) + '</td><td>' + _fbM(t.gp) + '</td><td>' + (t.adj ? _fbP(t.gp / t.adj) : '—') + '</td>' +
-    '<td class="' + (t.lv >= 0 ? 'pos' : 'neg') + '">' + _fbV(t.lv) + '</td><td>' + _fbM(t.bonus) + '</td><td class="paid">' + _fbM(t.paid) + '</td><td class="carry">' + (t.carry > 0 ? _fbM(t.carry) : '—') + '</td></tr>';
-  return h + '</tbody></table></div><div class="fb-foot">One line per foreman for payroll. * = balance carried from an earlier payment.</div>';
-}
-
 function _fbOpenHtml(){
   if (!_fb.open.length) return '<div class="card fb-empty">No split balances. Every approved bonus has been paid in full.</div>';
   var h = '<div class="card" style="padding:14px 16px"><div class="ct" style="margin-bottom:4px">Open bonus balances</div>' +
@@ -54389,7 +54570,7 @@ function _fbOpenHtml(){
       : o.target_status === 'draft' ? '<span class="fb-tag w" style="margin-left:0">In the ' + _fbKeyLabel(o.carry_to) + ' draft</span>'
       : '<span class="fb-tag" style="margin-left:0">Scheduled</span>';
     h += '<tr><td class="l">' + _fbKeyLabel(o.from_run) + '</td><td class="l" style="font-weight:600">' + _fbEsc(o.job_no) + '</td><td class="l">' + _fbEsc(o.job_name) + '</td>' +
-      '<td class="l">' + _fbEsc(o.foreman_name || '') + '</td><td>' + _fbM(o.bonus_calc) + '</td><td class="paid">' + _fbM(o.paid_amount) + '</td>' +
+      '<td class="l">' + _fbEsc((_fb.shares[o.line_id] && _fb.shares[o.line_id].length > 1) ? _fb.shares[o.line_id].map(function(x){ return x.foreman_name + ' ' + _fbPctTxt(x.share_pct); }).join(' / ') : (o.foreman_name || '')) + '</td><td>' + _fbM(o.bonus_calc) + '</td><td class="paid">' + _fbM(o.paid_amount) + '</td>' +
       '<td class="carry" style="font-weight:600">' + _fbM(o.balance) + '</td><td class="l">' + _fbKeyLabel(o.carry_to) + '</td><td class="l">' + st + '</td></tr>';
   });
   return h + '</tbody></table></div></div>';
@@ -54425,9 +54606,10 @@ function fbExportXlsx(){
       (run.goal_override ? ' · Goal override: ' + (run.override_reason || '') : '')], [],
     ['Included', 'Job #', 'Job name', 'Foreman', '% complete', 'Adj. contract', 'Final cost (proj.)', 'Gross profit', 'GP %', 'Earned ' + _fb.year,
      'Est. labor', 'Labor budget', 'Actual labor', 'Labor var.', 'Rev. share', 'Bonus', payLbl, 'Carry fwd', 'Balance paid in', 'Note']];
-  _fbRows().forEach(function(l){
+  _fbVisibleLinesAll().forEach(function(l){
     var co = l.line_type === 'carryover', carry = l.paid_set ? _fbN(l.bonus_calc) - _fbN(l.paid_amount) : 0;
-    aoa.push([co ? 'Carried' : (l.included ? 'Yes' : 'No'), l.job_no, l.job_name, l.foreman_name || '', _fbN(l.pct_complete), _fbN(l.adj_contract), _fbN(l.final_cost),
+    var shx = _fbSharesOf(l);
+    aoa.push([co ? 'Carried' : (l.included ? 'Yes' : 'No'), l.job_no, l.job_name, shx.length > 1 ? shx.map(function(x){ return x.name + ' ' + _fbPctTxt(x.pct); }).join(' / ') : (l.foreman_name || ''), _fbN(l.pct_complete), _fbN(l.adj_contract), _fbN(l.final_cost),
       _fbN(l.gross_profit), _fbN(l.gp_pct), _fbN(l.earned_ytd), _fbN(l.est_labor), _fbN(l.labor_budget), _fbN(l.actual_labor), _fbN(l.labor_var),
       _fbN(l.rev_share), _fbN(l.bonus_calc), _fbN(l.paid_amount), carry, l.paid_set ? _fbKeyLabel(l.carry_to) : '', _fbNote(l.note)]);
   });
@@ -54437,14 +54619,8 @@ function fbExportXlsx(){
     [4, 8, 14].forEach(function(c){ var a = XLSX.utils.encode_cell({ r: r, c: c }); if (ws[a]) ws[a].z = '0.0%'; });
     [5, 6, 7, 9, 10, 11, 12, 13, 15, 16, 17].forEach(function(c){ var a = XLSX.utils.encode_cell({ r: r, c: c }); if (ws[a]) ws[a].z = '$#,##0;($#,##0)'; });
   }
-  var fm = {};
-  _fb.lines.forEach(function(l){
-    if (l.line_type === 'new' && !l.included) return;
-    var k = l.foreman_name || '(no foreman)', o = fm[k] || (fm[k] = [k, [], 0, 0, 0]);
-    o[1].push(l.job_no); o[2] += _fbN(l.bonus_calc); o[3] += _fbN(l.paid_amount); if (l.paid_set) o[4] += _fbN(l.bonus_calc) - _fbN(l.paid_amount);
-  });
   var aoa2 = [['Foreman', 'Jobs', 'Bonus', payLbl, 'Carry fwd']];
-  Object.keys(fm).sort().forEach(function(k){ var o = fm[k]; aoa2.push([o[0], o[1].join(', '), o[2], o[3], o[4]]); });
+  _fbForemanRows().sort(function(x, y){ return x.name.localeCompare(y.name); }).forEach(function(o){ aoa2.push([o.name, o.jobs.join(', '), o.bonus, o.paid, o.carry]); });
   var ws2 = XLSX.utils.aoa_to_sheet(aoa2);
   ws2['!cols'] = [{ wch: 24 }, { wch: 30 }, { wch: 12 }, { wch: 14 }, { wch: 12 }];
   for (var r2 = 1; r2 < aoa2.length; r2++) [2, 3, 4].forEach(function(c){ var a = XLSX.utils.encode_cell({ r: r2, c: c }); if (ws2[a]) ws2[a].z = '$#,##0'; });
@@ -68727,7 +68903,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-10-FBONUS1';
+var KMI_BUILD = '2026-12-14-FBONUS2';
 
 var _kmiSessionId = (function(){
   try {
