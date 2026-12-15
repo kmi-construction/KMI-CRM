@@ -3116,7 +3116,7 @@ body.kai-open #kai-panel{display:flex}
   <div id="cash-body"></div>
 </div>
 
-<!-- FOREMAN BONUS (BONUS1, FBONUS2) -->
+<!-- FOREMAN BONUS (BONUS1, FBONUS3) -->
 <div class="pg" id="pg-foreman-bonus">
   <style>
     #pg-foreman-bonus .fb-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:16px}
@@ -53996,7 +53996,8 @@ async function apChkCommit(){
 // functions enforce the same roles; these rows only shape the UI. Numbers are
 // built server-side from the chosen WIP month (kmi_wip_report) and the job
 // cost labor lines (fnd_job_cost_report, approved COs in, pending out), then
-// frozen on approval. Split balances carry into a later payment.
+// frozen on approval. FBONUS3 (BONUS4): bonus = adj. contract x the job's rate
+// (pool / goal, locked when first paid); owed = bonus less all prior payments.
 var _fb = { shares: {}, sort: { k: 'adj_contract', d: -1 }, fsort: { k: 'paid', d: -1 }, q: '', fman: '', chip: 'all', sdraft: null, newYear: null, year: null, period: null, years: {}, runs: [], run: null, lines: [], open: [], tab: 'run', view: 'job', busy: false, err: '', wipPe: null, loaded: false };
 var _FB_PER = { jun: 'June', dec: 'December' };
 
@@ -54071,11 +54072,11 @@ async function _fbLoad(){
       if (l.error) throw l.error;
       _fb.lines = l.data || [];
     }
-    var o = await supabaseClient.from('kmi_bonus_open_balances').select('*').order('job_no');
+    var o = await supabaseClient.from('kmi_bonus_job_balances').select('*').order('job_no');
     if (o.error) throw o.error;
     _fb.open = o.data || [];
     _fb.shares = {};
-    var ids = _fb.lines.map(function(x){ return x.id; }).concat(_fb.open.map(function(x){ return x.line_id; }));
+    var ids = _fb.lines.map(function(x){ return x.id; }).concat(_fb.open.map(function(x){ return x.last_line_id; }).filter(function(x){ return x != null; }));
     if (ids.length) {
       var sh = await supabaseClient.from('kmi_bonus_line_shares').select('*').in('line_id', ids).order('sort_order');
       if (sh.error) throw sh.error;
@@ -54136,53 +54137,44 @@ function fbDeleteRun(){
 function fbToggleInc(id, on){ _fbRpc('kmi_bonus_set_line', { p_line_id: id, p_patch: { included: !!on } }); }
 function fbSetForeman(id, v){ _fbRpc('kmi_bonus_set_line', { p_line_id: id, p_patch: { foreman_user_id: v ? Number(v) : null } }, 'Foreman saved.'); }
 
-function _fbNextKeys(runKey){
-  var p = String(runKey).split('-'), y = Number(p[0]), out = [], k = p[1] === 'jun' ? [y, 'dec'] : [y + 1, 'jun'];
-  for (var i = 0; i < 4; i++) {
-    out.push(_fbKey(k[0], k[1]));
-    k = k[1] === 'jun' ? [k[0], 'dec'] : [k[0] + 1, 'jun'];
-  }
-  return out;
-}
-function fbSplitOpen(id){
+function _fbC(v){ var n = Math.round(_fbN(v) * 100) / 100; return (n < 0 ? '-$' : '$') + Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+function _fbRateTxt(r){ return r == null ? '—' : '$' + (_fbN(r) * 1000).toFixed(2); }
+function _fbBal(l){ return Math.max(_fbN(l.owed) - _fbN(l.paid_amount), 0); }
+function fbPayOpen(id){
   var ln = _fb.lines.filter(function(x){ return x.id === id; })[0];
   if (!ln || !_fb.run) return;
-  var calc = _fbN(ln.bonus_calc), cur = ln.paid_set ? _fbN(ln.paid_amount) : Math.round(calc / 2);
-  var yr = _fb.years[_fb.year], keys = _fbNextKeys(_fb.run.run_key);
-  var def = ln.carry_to || keys.filter(function(k){
-    var p = k.split('-'), y = _fb.years[Number(p[0])];
-    return !y || (p[1] === 'jun' ? y.pay_june : y.pay_dec);
-  })[0] || keys[0];
+  var owed = _fbN(ln.owed), bonus = _fbN(ln.bonus_calc), prev = _fbN(ln.paid_prev);
+  var pctAmt = Math.min(owed, Math.max(Math.round((bonus * Math.min(Math.max(ln.pct_complete == null ? 1 : _fbN(ln.pct_complete), 0), 1) - prev) * 100) / 100, 0));
+  var btn = function(lbl, v){ return '<button type="button" class="btn btn-sm" onclick="g(\'fb-pay-amt\').value=' + v.toFixed(2) + '">' + lbl + '</button>'; };
   var h = '<div style="padding:4px 2px;min-width:340px;max-width:460px">' +
-    '<div style="font-size:16px;font-weight:600">Split bonus payment</div>' +
+    '<div style="font-size:16px;font-weight:600">Pay now</div>' +
     '<div style="font-size:13px;color:#555;margin:3px 0 14px">' + _fbEsc(ln.job_no) + ' · ' + _fbEsc(ln.job_name) + ' · ' + _fbEsc(ln.foreman_name || 'no foreman') + '</div>' +
-    '<div style="background:#F5F5F3;border-radius:8px;padding:10px 12px;font-size:13px">Total bonus <b style="font-size:16px;margin-left:6px">' + _fbM(calc) + '</b></div>' +
+    '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;background:#F5F5F3;border-radius:8px;padding:10px 12px;font-size:12px;color:#555">' +
+      '<div>Bonus<div style="font-size:15px;font-weight:600;color:#1a1a1a">' + _fbC(bonus) + '</div></div>' +
+      '<div>Paid previously<div style="font-size:15px;font-weight:600;color:#1a1a1a">' + _fbC(prev) + '</div></div>' +
+      '<div>Owed<div style="font-size:15px;font-weight:600;color:#1a1a1a">' + _fbC(owed) + '</div></div></div>' +
     '<label style="display:flex;flex-direction:column;gap:5px;font-size:12px;color:#444;margin-top:12px">Pay in ' + _fbKeyLabel(_fb.run.run_key) + ' ($)' +
-      '<input id="fb-sp-amt" type="number" min="0" step="1" value="' + cur + '" class="fb-in" style="padding:7px 10px;border:1px solid #ccc;border-radius:6px;font-size:13px"></label>' +
-    '<div style="display:flex;gap:6px;margin-top:8px">' +
-      '<button type="button" class="btn btn-sm" onclick="g(\'fb-sp-amt\').value=' + Math.round(calc / 2) + '">50%</button>' +
-      '<button type="button" class="btn btn-sm" onclick="g(\'fb-sp-amt\').value=' + Math.round(calc) + '">100% (no split)</button></div>' +
-    '<label style="display:flex;flex-direction:column;gap:5px;font-size:12px;color:#444;margin-top:12px">Pay the balance in' +
-      '<select id="fb-sp-to" style="padding:7px 10px;border:1px solid #ccc;border-radius:6px;font-size:13px;font-family:inherit">' +
-      keys.map(function(k){ return '<option value="' + k + '"' + (k === def ? ' selected' : '') + '>' + _fbKeyLabel(k) + '</option>'; }).join('') +
-      '</select></label>' +
-    '<div style="font-size:12px;color:#555;margin-top:10px;line-height:1.45">The job stays open with this balance and loads into that payment when it is built. The balance is fixed now; it is not recalculated.</div>' +
+      '<input id="fb-pay-amt" type="number" min="0" step="0.01" value="' + _fbN(ln.paid_amount).toFixed(2) + '" style="padding:7px 10px;border:1px solid #ccc;border-radius:6px;font-size:13px"></label>' +
+    '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">' + btn('All owed', owed) + btn('50%', Math.round(owed * 50) / 100) +
+      btn('% complete (' + _fbP(ln.pct_complete == null ? 1 : ln.pct_complete) + ')', pctAmt) + btn('$0', 0) + '</div>' +
+    '<div style="font-size:12px;color:#555;margin-top:10px;line-height:1.45">Whatever is not paid stays on the job as its balance for the next payment. ' +
+      'The default is bonus × % complete, less what was paid before.</div>' +
     '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">' +
-      (ln.paid_set ? '<button type="button" class="btn" style="margin-right:auto" onclick="fbSplitClear(' + id + ')">Remove split</button>' : '') +
+      (ln.paid_set ? '<button type="button" class="btn" style="margin-right:auto" onclick="fbPayReset(' + id + ')">Back to default</button>' : '') +
       '<button type="button" class="btn" onclick="closeModal()">Cancel</button>' +
-      '<button type="button" class="btn btn-p" onclick="fbSplitSave(' + id + ')">Save</button></div></div>';
+      '<button type="button" class="btn btn-p" onclick="fbPaySave(' + id + ')">Save</button></div></div>';
   showModal(h);
 }
-function fbSplitSave(id){
+function fbPaySave(id){
   var ln = _fb.lines.filter(function(x){ return x.id === id; })[0]; if (!ln) return;
-  var amt = Math.round(Number((g('fb-sp-amt') || {}).value)), to = (g('fb-sp-to') || {}).value;
+  var amt = Math.round(Number((g('fb-pay-amt') || {}).value) * 100) / 100;
   if (!isFinite(amt) || amt < 0) { showToast('Enter the amount to pay now.', 'error'); return; }
+  if (amt > _fbN(ln.owed) + 0.001) { showToast('That is more than the ' + _fbC(ln.owed) + ' owed.', 'error'); return; }
   closeModal();
-  var patch = amt >= _fbN(ln.bonus_calc) ? { paid: null } : { paid: amt, carry_to: to };
-  _fbRpc('kmi_bonus_set_line', { p_line_id: id, p_patch: patch }, patch.paid === null ? 'Paid in full.' : 'Split saved.');
+  _fbRpc('kmi_bonus_set_line', { p_line_id: id, p_patch: { paid: amt } }, 'Pay now saved.');
 }
-function fbSplitClear(id){ closeModal(); _fbRpc('kmi_bonus_set_line', { p_line_id: id, p_patch: { paid: null } }, 'Split removed; paid in full.'); }
-
+function fbPayReset(id){ closeModal(); _fbRpc('kmi_bonus_set_line', { p_line_id: id, p_patch: { paid: null } }, 'Back to the default amount.'); }
+function fbLoss(id, on){ _fbRpc('kmi_bonus_set_line', { p_line_id: id, p_patch: { include_loss: !!on } }, on ? 'Loss job included.' : 'Loss job set back to $0.'); }
 function fbOverrideOpen(){
   if (!_fb.run) return;
   var h = '<div style="padding:4px 2px;min-width:340px;max-width:460px">' +
@@ -54225,9 +54217,7 @@ function fbNewYear(){
 
 function _fbVisibleLinesAll(){ return _fbRows(); }
 function _fbRows(){
-  var nw = _fb.lines.filter(function(l){ return l.line_type === 'new'; }).sort(function(a, b){ return _fbN(b.adj_contract) - _fbN(a.adj_contract) || String(a.job_no).localeCompare(String(b.job_no)); });
-  var co = _fb.lines.filter(function(l){ return l.line_type === 'carryover'; }).sort(function(a, b){ return String(a.job_no).localeCompare(String(b.job_no)); });
-  return nw.concat(co);
+  return _fb.lines.slice().sort(function(a, b){ return _fbN(b.adj_contract) - _fbN(a.adj_contract) || String(a.job_no).localeCompare(String(b.job_no)); });
 }
 function _fbSharesOf(l){
   var s = _fb.shares[l.id];
@@ -54235,37 +54225,36 @@ function _fbSharesOf(l){
   return l.foreman_user_id != null ? [{ id: l.foreman_user_id, name: l.foreman_name || ('User ' + l.foreman_user_id), pct: 100 }] : [];
 }
 function _fbAlloc(amt, sh){
-  var a = Math.round(_fbN(amt)), out = sh.map(function(s){ return Math.round(a * s.pct / 100); });
+  var a = Math.round(_fbN(amt) * 100), out = sh.map(function(s){ return Math.round(a * s.pct / 100); });
   var d = a - out.reduce(function(x, y){ return x + y; }, 0);
   if (out.length) out[0] += d;
-  return out;
+  return out.map(function(c){ return c / 100; });
 }
 function _fbPctTxt(p){ var n = _fbN(p); return (Math.round(n * 100) / 100) + '%'; }
-function _fbNeedsForeman(l){ return (l.line_type === 'carryover' || l.included) && _fbN(l.bonus_calc) > 0 && !_fbSharesOf(l).length; }
-
+function _fbNeedsForeman(l){ return l.included && _fbN(l.owed) > 0 && !_fbSharesOf(l).length; }
 var _FB_COLS = [['job_no','Job #',0],['job_name','Job name',0],['foreman','Foreman',0],['pct_complete','% complete',1],['adj_contract','Adj. contract',1],
   ['final_cost','Final cost (proj.)',1],['gross_profit','Gross profit',1],['gp_pct','GP %',1],['earned_ytd','Earned',1],['est_labor','Est. labor',1],
-  ['labor_budget','Labor budget',1],['actual_labor','Actual labor',1],['labor_var','Labor var.',1],['rev_share','Rev. share',1],['bonus_calc','Bonus',1],
-  ['paid_amount','Paid',1],['carry','Carry fwd',1]];
+  ['labor_budget','Labor budget',1],['actual_labor','Actual labor',1],['labor_var','Labor var.',1],['rate','Rate / $1,000',1],['bonus_calc','Bonus',1],
+  ['paid_prev','Paid previously',1],['owed','Owed',1],['paid_amount','Pay now',1],['balance','Balance',1]];
 var _FB_FCOLS = [['name','Foreman',0],['jobs','Jobs',0],['adj','Adj. contract',1],['ery','Earned',1],['gp','Gross profit',1],['gpp','GP %',1],
-  ['lv','Labor var.',1],['bonus','Bonus',1],['paid','Paid',1],['carry','Carry fwd',1]];
-var _FB_CHIPS = [['all','All'],['inc','Included'],['exc','Excluded'],['split','Split payments'],['needs','Needs foreman'],['carried','Carried balances']];
+  ['lv','Labor var.',1],['bonus','Bonus',1],['owed','Owed',1],['paid','Pay now',1],['bal','Balance',1]];
+var _FB_CHIPS = [['all','All'],['inc','Included'],['exc','Excluded'],['paying','Paying now'],['needs','Needs foreman'],['loss','Loss jobs'],['bal','Balance left'],['off','Not on WIP']];
 
 function _fbSortVal(l, k){
   if (k === 'foreman') { var s = _fbSharesOf(l); return s.length ? s[0].name : ''; }
-  if (k === 'carry') return l.paid_set ? _fbN(l.bonus_calc) - _fbN(l.paid_amount) : 0;
+  if (k === 'balance') return _fbBal(l);
   if (k === 'job_no' || k === 'job_name') return String(l[k] || '');
-  if (k === 'rev_share' && l.line_type === 'carryover') return -1;
   return _fbN(l[k]);
 }
 function _fbCmp(a, b, d){ var c = (typeof a === 'string') ? a.localeCompare(b, 'en-US', { numeric: true }) : (a - b); return c * d; }
 function _fbChipMatch(l, chip){
-  var co = l.line_type === 'carryover';
-  if (chip === 'inc') return !co && l.included;
-  if (chip === 'exc') return !co && !l.included;
-  if (chip === 'split') return !!l.paid_set;
+  if (chip === 'inc') return !!l.included;
+  if (chip === 'exc') return !l.included;
+  if (chip === 'paying') return _fbN(l.paid_amount) > 0;
   if (chip === 'needs') return _fbNeedsForeman(l);
-  if (chip === 'carried') return co;
+  if (chip === 'loss') return !!l.is_loss;
+  if (chip === 'bal') return l.included && _fbBal(l) > 0.004;
+  if (chip === 'off') return !!l.off_wip;
   return true;
 }
 function _fbVisibleLines(){
@@ -54297,7 +54286,7 @@ function _fbTh(cols, cur, fnName){
   return cols.map(function(c){
     var on = cur.k === c[0];
     return '<th class="' + (c[2] ? '' : 'l') + '" aria-sort="' + (on ? (cur.d < 0 ? 'descending' : 'ascending') : 'none') + '"><button type="button" class="fb-thb" onclick="' + fnName + '(\'' + c[0] + '\')">' +
-      _fbEsc(c[0] === 'earned_ytd' || c[0] === 'ery' ? 'Earned ' + _fb.year : c[0] === 'paid_amount' || c[0] === 'paid' ? (_fb.run ? 'Paid ' + _fbKeyLabel(_fb.run.run_key) : 'Paid') : c[1]) +
+      _fbEsc(c[0] === 'earned_ytd' || c[0] === 'ery' ? 'Earned ' + _fb.year : c[0] === 'paid_amount' || c[0] === 'paid' ? (_fb.run ? 'Pay now ' + _fbKeyLabel(_fb.run.run_key) : 'Pay now') : c[1]) +
       (on ? (cur.d < 0 ? ' ▼' : ' ▲') : '') + '</button></th>';
   }).join('');
 }
@@ -54336,8 +54325,7 @@ function _fbJobTable(){
     '<span style="margin-left:auto;font-size:12px;color:#5F6070">Showing ' + vis.length + ' of ' + _fb.lines.length + ' jobs</span></div>';
   h += '<div class="fb-scroll"><table class="fb-t"><thead><tr><th class="l">Incl.</th>' + _fbTh(_FB_COLS, _fb.sort, 'fbSort') + '<th class="l"></th></tr></thead><tbody>';
   vis.forEach(function(l){
-    var isCo = l.line_type === 'carryover', on = isCo || l.included, carry = l.paid_set ? _fbN(l.bonus_calc) - _fbN(l.paid_amount) : 0;
-    var sh = _fbSharesOf(l), multi = sh.length > 1, fcell;
+    var on = !!l.included, bal = _fbBal(l), sh = _fbSharesOf(l), multi = sh.length > 1, fcell;
     if (multi) {
       var txt = sh.map(function(s){ return _fbEsc(s.name) + ' ' + _fbPctTxt(s.pct); }).join(' · ');
       fcell = edit ? '<button type="button" class="fb-lnk" style="text-decoration:none;text-align:left;padding:0" onclick="fbSharesOpen(' + l.id + ')"><b>' + sh.length + ' foremen</b><br><span style="font-weight:400;color:#5F6070;font-size:11px">' + txt + '</span></button>'
@@ -54351,85 +54339,85 @@ function _fbJobTable(){
         list.map(function(c){ return '<option value="' + _fbEsc(c.id) + '"' + (String(c.id) === String(l.foreman_user_id) ? ' selected' : '') + '>' + _fbEsc(c.name) + '</option>'; }).join('') + '</select>' +
         (on ? ' <button type="button" class="fb-lnk" onclick="fbSharesOpen(' + l.id + ')" aria-label="Split ' + _fbEsc(l.job_no) + ' between foremen">+ foreman</button>' : '');
     } else fcell = l.foreman_name ? _fbEsc(l.foreman_name) : '<span class="fb-tag r" style="margin-left:0">No foreman</span>';
-    h += '<tr class="' + (isCo ? 'co' : (on ? '' : 'off')) + '">' +
-      '<td class="l">' + (isCo ? '—' : '<input type="checkbox"' + (l.included ? ' checked' : '') + (edit ? '' : ' disabled') +
-        ' onchange="fbToggleInc(' + l.id + ',this.checked)" aria-label="Include ' + _fbEsc(l.job_no) + '" style="width:16px;height:16px;accent-color:var(--kmi)">') + '</td>' +
+    var tags = '';
+    if (l.off_wip) tags += '<span class="fb-tag w">Not on WIP</span>';
+    else if (l.pct_complete != null && _fbN(l.pct_complete) < 0.9999) tags += '<span class="fb-tag">In progress</span>';
+    if (l.is_loss) tags += '<span class="fb-tag r">Loss job</span>' + (edit ? '<button type="button" class="fb-lnk" onclick="fbLoss(' + l.id + ',' + (_fbN(l.bonus_calc) > 0 ? 'false' : 'true') + ')">' + (_fbN(l.bonus_calc) > 0 ? 'Set to $0' : 'Include anyway') + '</button>' : '');
+    var dash = '—', ow = l.off_wip;
+    h += '<tr class="' + (on ? '' : 'off') + '">' +
+      '<td class="l"><input type="checkbox"' + (on ? ' checked' : '') + (edit ? '' : ' disabled') +
+        ' onchange="fbToggleInc(' + l.id + ',this.checked)" aria-label="Include ' + _fbEsc(l.job_no) + '" style="width:16px;height:16px;accent-color:var(--kmi)"></td>' +
       '<td class="l" style="font-weight:600">' + _fbEsc(l.job_no) + '</td>' +
-      '<td class="l">' + _fbEsc(l.job_name) + (isCo ? '<span class="fb-tag w">' + _fbEsc(_fbNote(l.note) || 'Carried balance') + '</span>' : (_fbN(l.pct_complete) < 0.9999 ? '<span class="fb-tag">In progress</span>' : '')) + '</td>' +
+      '<td class="l">' + _fbEsc(l.job_name) + tags + '</td>' +
       '<td class="l">' + fcell + '</td>' +
-      '<td>' + _fbP(l.pct_complete) + '</td><td>' + _fbM(l.adj_contract) + '</td><td>' + _fbM(l.final_cost) + '</td><td>' + _fbM(l.gross_profit) + '</td>' +
-      '<td>' + _fbP(l.gp_pct) + '</td><td>' + _fbM(l.earned_ytd) + '</td><td>' + _fbM(l.est_labor) + '</td><td>' + _fbM(l.labor_budget) + '</td>' +
-      '<td>' + _fbM(l.actual_labor) + '</td><td class="' + (_fbN(l.labor_var) >= 0 ? 'pos' : 'neg') + '">' + _fbV(l.labor_var) + '</td>' +
-      '<td>' + (isCo || !on ? '—' : _fbP(l.rev_share)) + '</td><td style="font-weight:600">' + (on ? _fbM(l.bonus_calc) : '—') + '</td>' +
-      '<td class="paid">' + (on ? _fbM(l.paid_amount) : '—') + '</td>' +
-      '<td class="carry">' + (carry > 0 ? _fbM(carry) : '—') + '</td>' +
-      '<td class="l">' + (l.paid_set ? '<span class="fb-tag w" style="margin-left:0">Split · ' + _fbKeyLabel(l.carry_to) + '</span>' : '') +
-        (edit && on && _fbN(l.bonus_calc) > 0 ? '<button type="button" class="fb-lnk" onclick="fbSplitOpen(' + l.id + ')">' + (l.paid_set ? 'Edit split' : 'Split…') + '</button>' : '') + '</td></tr>';
+      '<td>' + (ow ? dash : _fbP(l.pct_complete)) + '</td><td>' + _fbM(l.adj_contract) + '</td><td>' + (ow ? dash : _fbM(l.final_cost)) + '</td><td>' + (ow ? dash : _fbM(l.gross_profit)) + '</td>' +
+      '<td>' + (ow ? dash : _fbP(l.gp_pct)) + '</td><td>' + _fbM(l.earned_ytd) + '</td><td>' + (ow ? dash : _fbM(l.est_labor)) + '</td><td>' + (ow ? dash : _fbM(l.labor_budget)) + '</td>' +
+      '<td>' + (ow ? dash : _fbM(l.actual_labor)) + '</td><td class="' + (_fbN(l.labor_var) >= 0 ? 'pos' : 'neg') + '">' + (ow ? dash : _fbV(l.labor_var)) + '</td>' +
+      '<td>' + _fbRateTxt(l.rate) + '</td><td style="font-weight:600">' + _fbC(l.bonus_calc) + '</td>' +
+      '<td>' + _fbC(l.paid_prev) + '</td><td>' + _fbC(l.owed) + '</td>' +
+      '<td class="paid">' + (on ? _fbC(l.paid_amount) : dash) + (l.paid_set ? ' <span class="fb-tag" style="margin-left:2px" title="Amount entered by hand">set</span>' : '') + '</td>' +
+      '<td class="carry">' + (bal > 0.004 ? _fbC(bal) : dash) + '</td>' +
+      '<td class="l">' + (edit && on && _fbN(l.owed) > 0 ? '<button type="button" class="fb-lnk" onclick="fbPayOpen(' + l.id + ')">Edit pay</button>' : '') + '</td></tr>';
   });
-  if (!vis.length) h += '<tr><td class="l" colspan="19" style="padding:18px 10px;color:#5F6070">No jobs match these filters.</td></tr>';
+  if (!vis.length) h += '<tr><td class="l" colspan="21" style="padding:18px 10px;color:#5F6070">No jobs match these filters.</td></tr>';
   h += '<tr class="tot"><td class="l"></td><td class="l" colspan="3">Totals · ' + t.n + ' included shown</td><td>' + (t.adj ? _fbP(t.pw / t.adj) : '—') + '</td>' +
     '<td>' + _fbM(t.adj) + '</td><td>' + _fbM(t.fin) + '</td><td>' + _fbM(t.gp) + '</td><td>' + (t.adj ? _fbP(t.gp / t.adj) : '—') + '</td>' +
     '<td>' + _fbM(t.ery) + '</td><td>' + _fbM(t.el) + '</td><td>' + _fbM(t.bl) + '</td><td>' + _fbM(t.al) + '</td>' +
-    '<td class="' + (t.lv >= 0 ? 'pos' : 'neg') + '">' + _fbV(t.lv) + '</td><td>' + _fbP(t.share) + '</td>' +
-    '<td>' + _fbM(t.bonus) + '</td><td class="paid">' + _fbM(t.paid) + '</td><td class="carry">' + (t.carry > 0 ? _fbM(t.carry) : '—') + '</td><td></td></tr>';
+    '<td class="' + (t.lv >= 0 ? 'pos' : 'neg') + '">' + _fbV(t.lv) + '</td><td></td>' +
+    '<td>' + _fbC(t.bonus) + '</td><td>' + _fbC(t.prev) + '</td><td>' + _fbC(t.owed) + '</td><td class="paid">' + _fbC(t.paid) + '</td><td class="carry">' + _fbC(t.bal) + '</td><td></td></tr>';
   h += '</tbody></table></div>' +
-    '<div class="fb-foot">Click a column header to sort. Totals add up the jobs showing. From the ' + _fbEsc(_fbMonLabel(run.wip_period_end)) + ' WIP' + (run.built_at ? ', built ' + new Date(run.built_at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '') + '. ' +
-    'Bonus = pool × (adjusted contract ÷ total of included projects), whole dollars. Adjusted contract and est. labor include approved change orders; pending COs are left out. ' +
-    'Final cost is the WIP projected cost. Labor budget = % complete × est. labor; labor variance = labor budget − actual labor (Labor Cost + Winter Protection Labor), shown for information only. ' +
-    'A job split between foremen is divided by their percentages, including what is paid now and any carried balance.</div>';
+    '<div class="fb-foot">Click a column header to sort. Totals add up the included jobs showing. From the ' + _fbEsc(_fbMonLabel(run.wip_period_end)) + ' WIP' + (run.built_at ? ', built ' + new Date(run.built_at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '') + '. ' +
+    'Bonus = adjusted contract × the job’s rate (pool ÷ goal, locked when the job is first paid; jobs from the 2025 worksheet keep the 2025 rate). ' +
+    'Owed = bonus less everything paid before. Pay now defaults to bonus × % complete less what was paid, and $0 with no foreman; anything not paid stays on the job. ' +
+    'Loss jobs (projected GP at or below $0) get $0 unless included. Adjusted contract and est. labor include approved change orders; pending COs are left out. ' +
+    'Labor budget = % complete × est. labor; labor variance = labor budget − actual labor, for information only. ' +
+    'A job split between foremen is divided by their percentages.</div>';
   return h;
 }
-
 function _fbTotals(lines){
-  var t = { adj: 0, fin: 0, gp: 0, ery: 0, el: 0, bl: 0, al: 0, lv: 0, bonus: 0, paid: 0, carry: 0, n: 0, pw: 0, share: 0 };
+  var t = { adj: 0, fin: 0, gp: 0, ery: 0, el: 0, bl: 0, al: 0, lv: 0, bonus: 0, prev: 0, owed: 0, paid: 0, bal: 0, n: 0, pw: 0 };
   (lines || _fb.lines).forEach(function(l){
-    if (l.line_type === 'new' && l.included) {
-      t.n++; t.adj += _fbN(l.adj_contract); t.fin += _fbN(l.final_cost); t.gp += _fbN(l.gross_profit); t.ery += _fbN(l.earned_ytd);
-      t.el += _fbN(l.est_labor); t.bl += _fbN(l.labor_budget); t.al += _fbN(l.actual_labor); t.lv += _fbN(l.labor_var);
-      t.pw += _fbN(l.pct_complete) * _fbN(l.adj_contract); t.share += _fbN(l.rev_share);
-    }
-    if (l.line_type === 'carryover' || l.included) {
-      t.bonus += _fbN(l.bonus_calc); t.paid += _fbN(l.paid_amount);
-      if (l.paid_set) t.carry += _fbN(l.bonus_calc) - _fbN(l.paid_amount);
-    }
+    if (!l.included) return;
+    t.n++; t.adj += _fbN(l.adj_contract); t.ery += _fbN(l.earned_ytd);
+    if (!l.off_wip) {
+      t.fin += _fbN(l.final_cost); t.gp += _fbN(l.gross_profit); t.el += _fbN(l.est_labor); t.bl += _fbN(l.labor_budget);
+      t.al += _fbN(l.actual_labor); t.lv += _fbN(l.labor_var); t.pw += _fbN(l.pct_complete) * _fbN(l.adj_contract);
+    } else t.pw += _fbN(l.adj_contract);
+    t.bonus += _fbN(l.bonus_calc); t.prev += _fbN(l.paid_prev); t.owed += _fbN(l.owed); t.paid += _fbN(l.paid_amount); t.bal += _fbBal(l);
   });
   return t;
 }
-
 function _fbForemanRows(){
   var m = {};
   _fb.lines.forEach(function(l){
-    if (l.line_type === 'new' && !l.included) return;
+    if (!l.included) return;
     var sh = _fbSharesOf(l); if (!sh.length) sh = [{ id: '', name: '(no foreman)', pct: 100 }];
-    var carry = l.paid_set ? _fbN(l.bonus_calc) - _fbN(l.paid_amount) : 0;
-    var aB = _fbAlloc(l.bonus_calc, sh), aP = _fbAlloc(l.paid_amount, sh), aC = _fbAlloc(carry, sh);
+    var aB = _fbAlloc(l.bonus_calc, sh), aO = _fbAlloc(l.owed, sh), aP = _fbAlloc(l.paid_amount, sh), aL = _fbAlloc(_fbBal(l), sh);
     sh.forEach(function(s, i){
-      var k = String(s.id) + '|' + s.name, o = m[k] || (m[k] = { name: s.name, jobs: [], adj: 0, ery: 0, gp: 0, lv: 0, bonus: 0, paid: 0, carry: 0 });
+      var k = String(s.id) + '|' + s.name, o = m[k] || (m[k] = { name: s.name, jobs: [], adj: 0, ery: 0, gp: 0, lv: 0, bonus: 0, owed: 0, paid: 0, bal: 0 });
       var f = s.pct / 100;
-      o.jobs.push(l.job_no + (l.line_type === 'carryover' ? '*' : '') + (sh.length > 1 ? ' (' + _fbPctTxt(s.pct) + ')' : ''));
-      if (l.line_type === 'new') { o.adj += _fbN(l.adj_contract) * f; o.ery += _fbN(l.earned_ytd) * f; o.gp += _fbN(l.gross_profit) * f; o.lv += _fbN(l.labor_var) * f; }
-      o.bonus += aB[i]; o.paid += aP[i]; o.carry += aC[i];
+      o.jobs.push(l.job_no + (sh.length > 1 ? ' (' + _fbPctTxt(s.pct) + ')' : ''));
+      o.adj += _fbN(l.adj_contract) * f; o.ery += _fbN(l.earned_ytd) * f; o.gp += _fbN(l.gross_profit) * f; o.lv += _fbN(l.labor_var) * f;
+      o.bonus += aB[i]; o.owed += aO[i]; o.paid += aP[i]; o.bal += aL[i];
     });
   });
   return Object.keys(m).map(function(k){ var o = m[k]; o.gpp = o.adj ? o.gp / o.adj : 0; return o; });
 }
-
 function _fbForemanHtml(){
   var rows = _fbForemanRows(), k = _fb.fsort.k, d = _fb.fsort.d;
   rows.sort(function(a, b){ return _fbCmp(k === 'name' ? a.name : k === 'jobs' ? a.jobs.join(', ') : a[k], k === 'name' ? b.name : k === 'jobs' ? b.jobs.join(', ') : b[k], d) || a.name.localeCompare(b.name); });
-  var t = { adj: 0, ery: 0, gp: 0, lv: 0, bonus: 0, paid: 0, carry: 0 };
-  rows.forEach(function(o){ ['adj','ery','gp','lv','bonus','paid','carry'].forEach(function(x){ t[x] += o[x]; }); });
+  var t = { adj: 0, ery: 0, gp: 0, lv: 0, bonus: 0, owed: 0, paid: 0, bal: 0 };
+  rows.forEach(function(o){ ['adj','ery','gp','lv','bonus','owed','paid','bal'].forEach(function(x){ t[x] += o[x]; }); });
   var h = '<div class="fb-scroll"><table class="fb-t"><thead><tr>' + _fbTh(_FB_FCOLS, _fb.fsort, 'fbFSort') + '</tr></thead><tbody>';
   rows.forEach(function(o){
     h += '<tr><td class="l" style="font-weight:600">' + _fbEsc(o.name) + '</td><td class="l" style="white-space:normal;min-width:180px">' + _fbEsc(o.jobs.join(', ')) + '</td><td>' + _fbM(o.adj) + '</td><td>' + _fbM(o.ery) + '</td>' +
       '<td>' + _fbM(o.gp) + '</td><td>' + (o.adj ? _fbP(o.gpp) : '—') + '</td><td class="' + (o.lv >= 0 ? 'pos' : 'neg') + '">' + _fbV(o.lv) + '</td>' +
-      '<td style="font-weight:600">' + _fbM(o.bonus) + '</td><td class="paid">' + _fbM(o.paid) + '</td><td class="carry">' + (o.carry > 0 ? _fbM(o.carry) : '—') + '</td></tr>';
+      '<td>' + _fbC(o.bonus) + '</td><td>' + _fbC(o.owed) + '</td><td class="paid" style="font-weight:700">' + _fbC(o.paid) + '</td><td class="carry">' + _fbC(o.bal) + '</td></tr>';
   });
   h += '<tr class="tot"><td class="l" colspan="2">Totals</td><td>' + _fbM(t.adj) + '</td><td>' + _fbM(t.ery) + '</td><td>' + _fbM(t.gp) + '</td><td>' + (t.adj ? _fbP(t.gp / t.adj) : '—') + '</td>' +
-    '<td class="' + (t.lv >= 0 ? 'pos' : 'neg') + '">' + _fbV(t.lv) + '</td><td>' + _fbM(t.bonus) + '</td><td class="paid">' + _fbM(t.paid) + '</td><td class="carry">' + (t.carry > 0 ? _fbM(t.carry) : '—') + '</td></tr>';
-  return h + '</tbody></table></div><div class="fb-foot">One line per foreman for payroll. A job split between foremen is divided by their percentages (whole dollars; any leftover dollar to the first foreman listed). * = balance carried from an earlier payment.</div>';
+    '<td class="' + (t.lv >= 0 ? 'pos' : 'neg') + '">' + _fbV(t.lv) + '</td><td>' + _fbC(t.bonus) + '</td><td>' + _fbC(t.owed) + '</td><td class="paid">' + _fbC(t.paid) + '</td><td class="carry">' + _fbC(t.bal) + '</td></tr>';
+  return h + '</tbody></table></div><div class="fb-foot">One line per foreman for payroll: Pay now is this payment. A job split between foremen is divided by their percentages (any leftover cent to the first foreman listed).</div>';
 }
-
 function fbSharesOpen(id){
   var ln = _fb.lines.filter(function(x){ return x.id === id; })[0]; if (!ln) return;
   var sh = _fbSharesOf(ln);
@@ -54540,17 +54528,19 @@ function _fbRender(){
         '<div class="s">Earned YTD, all WIP jobs, ' + _fbEsc(_fbMonLabel(run.wip_period_end)) + ' · goal ' + _fbM(goal) + '<br>' + goalTxt + ov + '</div>' +
         (run.goal_override && run.override_reason ? '<div class="s" style="font-style:italic">Override: ' + _fbEsc(run.override_reason) + '</div>' : '') +
         '<div class="fb-bar2"><span style="width:' + Math.min(100, pct * 100).toFixed(0) + '%"></span></div></div>' +
-      '<div class="fb-kpi"><div class="l">Bonus pool</div><div class="v">' + _fbM(run.pool) + '</div><div class="s">' + t.n + ' projects' +
-        (_fb.lines.some(function(l){ return l.line_type === 'carryover'; }) ? ' + carried balances' : '') + '</div></div>' +
-      '<div class="fb-kpi"><div class="l">Paid this payment · ' + _fbKeyLabel(run.run_key) + '</div><div class="v pos">' + _fbM(t.paid) + '</div><div class="s">Total bonus ' + _fbM(t.bonus) + '</div></div>' +
-      '<div class="fb-kpi"><div class="l">Carried to a later payment</div><div class="v carry">' + _fbM(t.carry) + '</div><div class="s">' +
-        (function(n){ return n + (n === 1 ? ' split job stays' : ' split jobs stay') + ' open'; })(_fb.lines.filter(function(l){ return l.paid_set; }).length) + '</div></div>' +
+      '<div class="fb-kpi"><div class="l">Bonus rate</div><div class="v">' + _fbRateTxt(run.revenue_goal > 0 ? run.pool / run.revenue_goal : 0) + ' <span style="font-size:13px;font-weight:400;color:#5F6070">per $1,000</span></div>' +
+        '<div class="s">Pool ' + _fbM(run.pool) + ' \u00f7 goal ' + _fbM(run.revenue_goal) + '<br>' +
+        (function(n){ return n ? n + (n === 1 ? ' job keeps its' : ' jobs keep their') + ' locked rate' : 'New jobs lock this rate when first paid'; })(_fb.lines.filter(function(l){ return run.revenue_goal > 0 && Math.abs(_fbN(l.rate) - run.pool / run.revenue_goal) > 1e-9; }).length) + '</div></div>' +
+      '<div class="fb-kpi"><div class="l">Pay now \u00b7 ' + _fbKeyLabel(run.run_key) + '</div><div class="v pos">' + _fbC(t.paid) + '</div><div class="s">' +
+        _fb.lines.filter(function(l){ return l.included && _fbN(l.paid_amount) > 0; }).length + ' jobs \u00b7 owed ' + _fbC(t.owed) + '</div></div>' +
+      '<div class="fb-kpi"><div class="l">Balance left after this payment</div><div class="v carry">' + _fbC(t.bal) + '</div><div class="s">' +
+        _fb.lines.filter(function(l){ return l.included && _fbBal(l) > 0.004; }).length + ' jobs keep a balance</div></div>' +
     '</div>';
   }
 
   b += '<div class="fb-tabs" role="tablist">' +
     '<button type="button" class="fb-tab' + (_fb.tab === 'run' ? ' on' : '') + '" onclick="fbTab(\'run\')">' + (_fb.period ? _FB_PER[_fb.period] + ' ' + _fb.year + ' payment' : 'Payment') + '</button>' +
-    '<button type="button" class="fb-tab' + (_fb.tab === 'open' ? ' on' : '') + '" onclick="fbTab(\'open\')">Open balances (' + _fb.open.filter(function(o){ return o.target_status !== 'approved'; }).length + ')</button>' +
+    '<button type="button" class="fb-tab' + (_fb.tab === 'open' ? ' on' : '') + '" onclick="fbTab(\'open\')">Job balances (' + _fb.open.filter(function(o){ return _fbN(o.balance) >= 0.005 && !o.excluded; }).length + ')</button>' +
     '<button type="button" class="fb-tab' + (_fb.tab === 'setup' ? ' on' : '') + '" onclick="fbTab(\'setup\')">Bonus setup</button></div>';
 
   if (_fb.tab === 'run') b += _fbRunHtml(run, draft, can);
@@ -54560,22 +54550,25 @@ function _fbRender(){
 }
 
 function _fbOpenHtml(){
-  if (!_fb.open.length) return '<div class="card fb-empty">No split balances. Every approved bonus has been paid in full.</div>';
-  var h = '<div class="card" style="padding:14px 16px"><div class="ct" style="margin-bottom:4px">Open bonus balances</div>' +
-    '<div style="font-size:12.5px;color:#555;margin-bottom:10px">Split jobs stay open and load into the payment they are scheduled for when it is built.</div>' +
-    '<div class="fb-scroll"><table class="fb-t"><thead><tr><th class="l">From</th><th class="l">Job #</th><th class="l">Job name</th><th class="l">Foreman</th>' +
-    '<th>Total bonus</th><th>Paid</th><th>Balance</th><th class="l">Pay in</th><th class="l">Status</th></tr></thead><tbody>';
-  _fb.open.forEach(function(o){
-    var st = o.target_status === 'approved' ? '<span class="fb-tag" style="margin-left:0;background:#EAF3DE;color:#2F5A0C">Paid ' + _fbKeyLabel(o.carry_to) + '</span>'
-      : o.target_status === 'draft' ? '<span class="fb-tag w" style="margin-left:0">In the ' + _fbKeyLabel(o.carry_to) + ' draft</span>'
-      : '<span class="fb-tag" style="margin-left:0">Scheduled</span>';
-    h += '<tr><td class="l">' + _fbKeyLabel(o.from_run) + '</td><td class="l" style="font-weight:600">' + _fbEsc(o.job_no) + '</td><td class="l">' + _fbEsc(o.job_name) + '</td>' +
-      '<td class="l">' + _fbEsc((_fb.shares[o.line_id] && _fb.shares[o.line_id].length > 1) ? _fb.shares[o.line_id].map(function(x){ return x.foreman_name + ' ' + _fbPctTxt(x.share_pct); }).join(' / ') : (o.foreman_name || '')) + '</td><td>' + _fbM(o.bonus_calc) + '</td><td class="paid">' + _fbM(o.paid_amount) + '</td>' +
-      '<td class="carry" style="font-weight:600">' + _fbM(o.balance) + '</td><td class="l">' + _fbKeyLabel(o.carry_to) + '</td><td class="l">' + st + '</td></tr>';
+  var rows = _fb.open.filter(function(o){ return _fbN(o.balance) >= 0.005 && !o.excluded; });
+  if (!rows.length) return '<div class="card fb-empty">No job has an unpaid bonus balance after the approved payments.</div>';
+  var tb = 0, tp = 0, tl = 0;
+  var h = '<div class="card" style="padding:14px 16px"><div class="ct" style="margin-bottom:4px">Bonus balances by job</div>' +
+    '<div style="font-size:12.5px;color:#555;margin-bottom:10px">After every approved payment, including what was paid on the 2025 worksheet. A job stays here until its bonus is paid off.</div>' +
+    '<div class="fb-scroll"><table class="fb-t"><thead><tr><th class="l">Job #</th><th class="l">Job name</th><th class="l">Foreman</th><th>Rate / $1,000</th><th class="l">Rate from</th>' +
+    '<th>Bonus</th><th>Paid to date</th><th>Balance</th><th class="l">Last payment</th></tr></thead><tbody>';
+  rows.forEach(function(o){
+    var sh = o.last_line_id && _fb.shares[o.last_line_id] && _fb.shares[o.last_line_id].length > 1 ? _fb.shares[o.last_line_id] : null;
+    tb += _fbN(o.bonus); tp += _fbN(o.paid_to_date); tl += _fbN(o.balance);
+    h += '<tr><td class="l" style="font-weight:600">' + _fbEsc(o.job_no) + '</td><td class="l">' + _fbEsc(o.job_name) + '</td>' +
+      '<td class="l">' + _fbEsc(sh ? sh.map(function(x){ return x.foreman_name + ' ' + _fbPctTxt(x.share_pct); }).join(' / ') : (o.foreman_name || '')) + '</td>' +
+      '<td>' + _fbRateTxt(o.rate) + '</td><td class="l">' + (o.rate_source === 'import' ? '2025 worksheet' : o.rate_year ? String(o.rate_year) : 'not locked') + '</td>' +
+      '<td>' + _fbC(o.bonus) + '</td><td class="paid">' + _fbC(o.paid_to_date) + '</td><td class="carry" style="font-weight:600">' + _fbC(o.balance) + '</td>' +
+      '<td class="l">' + (o.last_run ? _fbKeyLabel(o.last_run) : (o.rate_source === 'import' ? 'Dec 2025 (worksheet)' : '—')) + '</td></tr>';
   });
+  h += '<tr class="tot"><td class="l" colspan="5">Totals · ' + rows.length + ' jobs</td><td>' + _fbC(tb) + '</td><td class="paid">' + _fbC(tp) + '</td><td class="carry">' + _fbC(tl) + '</td><td></td></tr>';
   return h + '</tbody></table></div></div>';
 }
-
 function _fbSetupHtml(can){
   var y = _fb.newYear && _fb.tab === 'setup' ? _fb.newYear : (_fb.years[_fb.year] || { year: _fb.year, revenue_goal: '', pool: '', pay_june: true, pay_dec: true });
   var ro = can ? '' : ' disabled';
@@ -54592,38 +54585,42 @@ function _fbSetupHtml(can){
     '<label style="display:flex;gap:8px;align-items:center;font-size:13px"><input id="fb-y-dec" type="checkbox"' + (y.pay_dec ? ' checked' : '') + ro + ' style="width:16px;height:16px;accent-color:var(--kmi)">Pre-Christmas payment</label>' +
     (can ? '<div style="margin-top:16px"><button type="button" class="btn btn-p btn-sm" onclick="fbSaveYear()"' + (_fb.busy ? ' disabled' : '') + '>Save setup</button></div>' : '') +
     '<div class="fb-foot" style="margin-top:14px;border-top:.5px solid #eee;padding-top:12px">' +
-      'Rules: the pool is split by adjusted contract (contract plus approved change orders). The goal is measured on company-wide earned revenue YTD from the WIP; ' +
-      'below goal no pool is released unless an Admin overrides it with a reason. A split balance is fixed when it is split. Labor variance is information only. ' +
+      'Rules: each job\u2019s bonus = adjusted contract (contract plus approved change orders) \u00d7 rate, where rate = pool \u00f7 goal. A job\u2019s rate is locked the first time it is paid; jobs from the 2025 worksheet keep the 2025 rate. ' +
+      'The bonus belongs to the job for its life: owed = bonus less everything paid before, and a job stays on the list until it is paid off. ' +
+      'Pay now defaults to bonus \u00d7 % complete less what was paid ($0 with no foreman) and can be changed. Loss jobs get $0 unless included. ' +
+      'The goal is measured on company-wide earned revenue YTD from the WIP; below goal nothing is paid unless an Admin overrides it with a reason. Labor variance is information only. ' +
       'Saving a new goal or pool updates any draft payment for the year; approved payments keep their numbers.</div></div>';
 }
 
 function fbExportXlsx(){
   var run = _fb.run; if (!run || typeof XLSX === 'undefined') return;
-  var lbl = _fbKeyLabel(run.run_key), payLbl = 'Paid ' + lbl;
-  var aoa = [['KMI Construction – Foreman Bonus – ' + lbl + ' payment'],
-    ['From the ' + _fbMonLabel(run.wip_period_end) + ' WIP · ' + (run.status === 'approved' ? 'Approved' : 'Draft') +
-      ' · Revenue ' + _fbM(run.company_revenue) + ' vs goal ' + _fbM(run.revenue_goal) + ' · Pool ' + _fbM(run.pool) +
-      (run.goal_override ? ' · Goal override: ' + (run.override_reason || '') : '')], [],
+  var lbl = _fbKeyLabel(run.run_key), payLbl = 'Pay now ' + lbl;
+  var aoa = [['KMI Construction \u2013 Foreman Bonus \u2013 ' + lbl + ' payment'],
+    ['From the ' + _fbMonLabel(run.wip_period_end) + ' WIP \u00b7 ' + (run.status === 'approved' ? 'Approved' : 'Draft') +
+      ' \u00b7 Revenue ' + _fbM(run.company_revenue) + ' vs goal ' + _fbM(run.revenue_goal) + ' \u00b7 Rate ' + _fbRateTxt(run.revenue_goal > 0 ? run.pool / run.revenue_goal : 0) + ' per $1,000' +
+      (run.goal_override ? ' \u00b7 Goal override: ' + (run.override_reason || '') : '')], [],
     ['Included', 'Job #', 'Job name', 'Foreman', '% complete', 'Adj. contract', 'Final cost (proj.)', 'Gross profit', 'GP %', 'Earned ' + _fb.year,
-     'Est. labor', 'Labor budget', 'Actual labor', 'Labor var.', 'Rev. share', 'Bonus', payLbl, 'Carry fwd', 'Balance paid in', 'Note']];
+     'Est. labor', 'Labor budget', 'Actual labor', 'Labor var.', 'Rate / $1,000', 'Bonus', 'Paid previously', 'Owed', payLbl, 'Balance', 'Note']];
   _fbVisibleLinesAll().forEach(function(l){
-    var co = l.line_type === 'carryover', carry = l.paid_set ? _fbN(l.bonus_calc) - _fbN(l.paid_amount) : 0;
-    var shx = _fbSharesOf(l);
-    aoa.push([co ? 'Carried' : (l.included ? 'Yes' : 'No'), l.job_no, l.job_name, shx.length > 1 ? shx.map(function(x){ return x.name + ' ' + _fbPctTxt(x.pct); }).join(' / ') : (l.foreman_name || ''), _fbN(l.pct_complete), _fbN(l.adj_contract), _fbN(l.final_cost),
-      _fbN(l.gross_profit), _fbN(l.gp_pct), _fbN(l.earned_ytd), _fbN(l.est_labor), _fbN(l.labor_budget), _fbN(l.actual_labor), _fbN(l.labor_var),
-      _fbN(l.rev_share), _fbN(l.bonus_calc), _fbN(l.paid_amount), carry, l.paid_set ? _fbKeyLabel(l.carry_to) : '', _fbNote(l.note)]);
+    var shx = _fbSharesOf(l), ow = !!l.off_wip;
+    aoa.push([l.included ? 'Yes' : 'No', l.job_no, l.job_name, shx.length > 1 ? shx.map(function(x){ return x.name + ' ' + _fbPctTxt(x.pct); }).join(' / ') : (l.foreman_name || ''),
+      ow ? '' : _fbN(l.pct_complete), _fbN(l.adj_contract), ow ? '' : _fbN(l.final_cost), ow ? '' : _fbN(l.gross_profit), ow ? '' : _fbN(l.gp_pct), _fbN(l.earned_ytd),
+      ow ? '' : _fbN(l.est_labor), ow ? '' : _fbN(l.labor_budget), ow ? '' : _fbN(l.actual_labor), ow ? '' : _fbN(l.labor_var),
+      Math.round(_fbN(l.rate) * 100000) / 100, _fbN(l.bonus_calc), _fbN(l.paid_prev), _fbN(l.owed), l.included ? _fbN(l.paid_amount) : 0, l.included ? _fbBal(l) : _fbN(l.owed),
+      [ow ? 'Not on WIP' : '', l.is_loss ? 'Loss job' : '', l.paid_set ? 'Pay set by hand' : '', _fbNote(l.note)].filter(Boolean).join('; ')]);
   });
   var ws = XLSX.utils.aoa_to_sheet(aoa);
-  ws['!cols'] = [8, 9, 32, 20, 10, 14, 14, 13, 8, 14, 13, 13, 13, 12, 9, 11, 13, 11, 13, 24].map(function(w){ return { wch: w }; });
+  ws['!cols'] = [8, 9, 32, 20, 10, 14, 14, 13, 8, 14, 13, 13, 13, 12, 10, 12, 13, 12, 13, 12, 28].map(function(w){ return { wch: w }; });
   for (var r = 4; r < aoa.length; r++) {
-    [4, 8, 14].forEach(function(c){ var a = XLSX.utils.encode_cell({ r: r, c: c }); if (ws[a]) ws[a].z = '0.0%'; });
-    [5, 6, 7, 9, 10, 11, 12, 13, 15, 16, 17].forEach(function(c){ var a = XLSX.utils.encode_cell({ r: r, c: c }); if (ws[a]) ws[a].z = '$#,##0;($#,##0)'; });
+    [4, 8].forEach(function(c){ var a = XLSX.utils.encode_cell({ r: r, c: c }); if (ws[a] && ws[a].v !== '') ws[a].z = '0.0%'; });
+    [5, 6, 7, 9, 10, 11, 12, 13].forEach(function(c){ var a = XLSX.utils.encode_cell({ r: r, c: c }); if (ws[a] && ws[a].v !== '') ws[a].z = '$#,##0;($#,##0)'; });
+    [14, 15, 16, 17, 18, 19].forEach(function(c){ var a = XLSX.utils.encode_cell({ r: r, c: c }); if (ws[a]) ws[a].z = '$#,##0.00;($#,##0.00)'; });
   }
-  var aoa2 = [['Foreman', 'Jobs', 'Bonus', payLbl, 'Carry fwd']];
-  _fbForemanRows().sort(function(x, y){ return x.name.localeCompare(y.name); }).forEach(function(o){ aoa2.push([o.name, o.jobs.join(', '), o.bonus, o.paid, o.carry]); });
+  var aoa2 = [['Foreman', 'Jobs', 'Bonus', 'Owed', payLbl, 'Balance']];
+  _fbForemanRows().sort(function(x, y){ return x.name.localeCompare(y.name); }).forEach(function(o){ aoa2.push([o.name, o.jobs.join(', '), o.bonus, o.owed, o.paid, o.bal]); });
   var ws2 = XLSX.utils.aoa_to_sheet(aoa2);
-  ws2['!cols'] = [{ wch: 24 }, { wch: 30 }, { wch: 12 }, { wch: 14 }, { wch: 12 }];
-  for (var r2 = 1; r2 < aoa2.length; r2++) [2, 3, 4].forEach(function(c){ var a = XLSX.utils.encode_cell({ r: r2, c: c }); if (ws2[a]) ws2[a].z = '$#,##0'; });
+  ws2['!cols'] = [{ wch: 24 }, { wch: 36 }, { wch: 13 }, { wch: 13 }, { wch: 15 }, { wch: 13 }];
+  for (var r2 = 1; r2 < aoa2.length; r2++) [2, 3, 4, 5].forEach(function(c){ var a = XLSX.utils.encode_cell({ r: r2, c: c }); if (ws2[a]) ws2[a].z = '$#,##0.00'; });
   var wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Bonus by job');
   XLSX.utils.book_append_sheet(wb, ws2, 'By foreman');
@@ -68903,7 +68900,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-14-FBONUS2';
+var KMI_BUILD = '2026-12-14-FBONUS3';
 
 var _kmiSessionId = (function(){
   try {
