@@ -2630,7 +2630,7 @@ body.kai-open #kai-panel{display:flex}
             <option value="Rejected">Rejected</option>
             <option value="Voided">Voided</option>
           </select>
-          <select id="nprj-cor-filing-filter" class="fs" onchange="renderProjectCorList()" title="Filter by SharePoint filing"><option value="">Filing: all</option><option value="notfiled">Not filed</option><option value="failed">Failed</option></select><!-- CFILE1 -->
+          <select id="nprj-cor-filing-filter" class="fs" onchange="renderProjectCorList()" title="Filter by SharePoint filing"><option value="">Filing: all</option><option value="notfiled">Not filed</option><option value="failed">Failed</option><option value="csv">Foundation CSVs not filed</option></select><!-- CFILE1, CFILE2 -->
           <button class="btn btn-sm" onclick="showCorLogModal()" id="nprj-cor-log-btn" title="Download a Change Order Log PDF with a contract summary">&#8595; Download log</button>
           <button class="btn btn-sm" onclick="corSmartUploadForProject()" id="nprj-cor-smart-up-btn" title="Upload a historical COR PDF (e.g. exported from Excel) &#8212; AI fills in the form, COR goes straight to Pending for PM disposition">&#10024; Smart upload</button>
           <button class="btn btn-sm" onclick="xcStart()" id="nprj-cor-xl-btn" title="Create CORs from KMI&#8217;s old Excel COR workbook (one sheet per COR)">&#8679; Import Excel</button>
@@ -2672,6 +2672,7 @@ body.kai-open #kai-panel{display:flex}
             <option value="Voided">Voided</option>
             <option value="Rolled into COR">Rolled into COR</option>
           </select>
+          <select id="nprj-tm-filing-filter" class="fs" style="display:none" onchange="renderProjectTmList()" title="Filter by SharePoint filing"><option value="">Filing: all</option><option value="notfiled">Not filed</option><option value="failed">Failed</option></select><!-- CFILE2 -->
           <button class="btn btn-sm" onclick="tmSmartUploadForProject()" id="nprj-tm-smart-up-btn" title="Upload a scanned/photographed paper ticket — AI fills in the form, ticket goes straight to Signed (Uploaded)">&#10024; Smart upload</button>
           <button class="btn btn-sm btn-p" onclick="tmNewForProject()" id="nprj-tm-new-btn">+ New ticket</button>
         </div>
@@ -19034,6 +19035,7 @@ async function _tmAttAppendPdf(doc, ab, t, row, idx, total) {
 
 // A missing file still gets a page, so a gap in the backup is visible.
 function _tmAttAppendPlaceholder(doc, t, row, idx, total, reason) {
+  doc._cf2Missing = (doc._cf2Missing || 0) + 1;   // CFILE2
   var pg = _tmAttAddPage(doc, false);
   _tmAttDrawBand(doc, pg.pw, t, row, idx, total, false);
   doc.setFont('helvetica', 'normal');
@@ -20134,6 +20136,7 @@ async function uploadSignedPdf() {
     saveDB();
     var upRes = await kmiVgUpsert('tmTickets', toSBTmTicket(t));
     if (upRes && upRes.error) throw new Error('Sync error: ' + upRes.error.message);
+    cf2Soon(t.projectId);   // CFILE2
 
     closeModal();
     viewTmTicket(t.id);
@@ -20727,6 +20730,7 @@ async function confirmSmartUploadTicket() {
   db.activity.unshift({text: 'T&M ticket ' + ticket.ticketNumber + ' smart-uploaded (Signed)', type: 'won', time: 'Just now'});
   saveDB();
 
+  if (syncOk) cf2Soon(p.id);   // CFILE2
   // Phase 4 — best-effort: notify the assigned PM. Failure here doesn't
   // affect ticket success; we just toast.
   try {
@@ -21449,7 +21453,8 @@ function renderProjectCorList() {
   var rows = (db.cors || []).filter(function(c){
     if (String(c.projectId) !== String(pid)) return false;
     if (statusFilter && (c.status || 'Draft') !== statusFilter) return false;
-    if (filingFilter && cfCorKind(c, cfd) !== filingFilter) return false;   // CFILE1
+    if (filingFilter === 'csv') { if (['notfiled', 'skipped', 'failed'].indexOf(cf2CorKind(c, cf2Data(pid))) === -1) return false; }   // CFILE2
+    else if (filingFilter && cfCorKind(c, cfd) !== filingFilter) return false;   // CFILE1
     return true;
   });
   rows.sort(function(a, b){ return _corCompare(a, b, _prjCorSort.key, _prjCorSort.dir); });
@@ -21458,6 +21463,7 @@ function renderProjectCorList() {
   head = head.replace('<th style="padding:8px 10px;text-align:left">Actions</th>',                       // CFILE1
     '<th style="padding:8px 10px;text-align:left;white-space:nowrap">SharePoint</th><th style="padding:8px 10px;text-align:left">Actions</th>');
   cfSummary(pid, cfd);                                                                         // CFILE1
+  cf2LogRender(pid);                                                                           // CFILE2
 
   if (!rows.length) {
     el.innerHTML = '<table style="width:100%;font-size:13px"><thead><tr style="background:#f5f5f5">' + head +
@@ -21486,7 +21492,7 @@ function renderProjectCorList() {
       '<td style="padding:8px 10px">' + corStatusBadge(c) + '</td>' +
       '<td style="padding:8px 10px;white-space:nowrap">' + ocoChipHtml(c) + '</td>' +   // OCO2
       '<td style="padding:8px 10px">' + corEsc(creatorName) + '</td>' +
-      '<td style="padding:8px 10px;white-space:nowrap">' + cfCorCellHtml(c, cfd) + '</td>' +   // CFILE1
+      '<td style="padding:8px 10px;white-space:nowrap">' + cfCorCellHtml(c, cfd) + cf2CorChipHtml(c) + '</td>' +   // CFILE1, CFILE2
       '<td style="padding:8px 10px;white-space:nowrap">' + actions + '</td>' +
       '</tr>';
   }).join('');
@@ -24813,6 +24819,7 @@ async function corFilingRender(c) {
 
 // Called after every COR status change made in this browser.
 async function corFilingAfterTransition(c) {
+  if (c) cf2Soon(c.projectId);   // CFILE2: the log and the Foundation files
   if (!c || !supabaseClient || corIsBackCharge(c.corType)) return;
   var id = String(c.id);
   try {
@@ -24859,6 +24866,344 @@ async function corFilingEnsure(ids) {
     finally { delete _cfBusy[String(c.id)]; }
   }
   Object.keys(pids).forEach(function(pid){ cfInvalidate(pid); cfKick(pid); });
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// CFILE2: signed T&M tickets, the change order log and the Foundation CSVs
+// go to SharePoint by themselves (05-T&M Tickets, 04-Change Order Log,
+// 06-Foundation Breakdown). The database lists what is due in kmi_co_filing.
+// Any open office page builds the next one with the same code the Download
+// and Export buttons use, from records read fresh, and hands it in; the
+// cor-filing Edge Function puts it in the job folder.
+// ═══════════════════════════════════════════════════════════════════════
+var CF2_TICKET_STATUSES = ['Signed', 'Signed (Uploaded)', 'Approved by KMI PM'];
+var _cf2On = null;         // null = not known yet, false = the database part is not in
+var _cf2Cache = {};        // pid -> { data:{tm:{}, fnd:{}, log:row}, at, loading }
+var _cf2Busy = false;      // this page is building one
+var _cf2Timer = null, _cf2LastInput = 0;
+
+function cf2Role() { return _currentUser ? normalizeRole(_currentUser.role) : ''; }
+// The same people as the Export buttons for the CSVs; the coordinator too for the rest.
+function cf2May(kind) {
+  var r = cf2Role();
+  return r === 'Admin' || r === 'Project Manager' || r === 'Accounting' || (kind !== 'fnd' && r === 'Project Coordinator');
+}
+function _cf2Gone(err) { return !!err && /^(PGRST202|PGRST205|42P01|42883)$/.test(String(err.code || '')); }
+
+async function _cf2Rpc(name, args) {
+  var r = await supabaseClient.rpc(name, args || {});
+  if (r && r.error) { if (_cf2Gone(r.error)) _cf2On = false; throw new Error(r.error.message); }
+  return r ? r.data : null;
+}
+
+// ── What is filed: shown on the T&M and Change Orders tabs ─────────────
+function cf2Data(pid) {
+  var ent = _cf2Cache[String(pid || '')];
+  if (_cf2On !== false && (!ent || (!ent.loading && Date.now() - (ent.at || 0) > 60000))) cf2Load(pid);
+  ent = _cf2Cache[String(pid || '')];
+  return (ent && ent.data) ? ent.data : { tm: {}, fnd: {}, log: null };
+}
+
+async function cf2Load(pid) {
+  var k = String(pid || '');
+  if (!k || !supabaseClient || _cf2On === false) return;
+  var ent = _cf2Cache[k] || (_cf2Cache[k] = {});
+  if (ent.loading) return;
+  ent.loading = true;
+  try {
+    var d = { tm: {}, fnd: {}, log: null }, from = 0, r;
+    do {
+      r = await supabaseClient.from('kmi_co_filing')
+        .select('kind,ref_id,period,state,want_seq,filed_seq,note,last_error,sp_files,sp_folder_url,filed_at')
+        .eq('project_id', Number(pid)).order('kind').order('ref_id').order('period').range(from, from + 999);
+      if (r.error) { if (_cf2Gone(r.error)) _cf2On = false; throw r.error; }
+      (r.data || []).forEach(function(x){
+        if (x.kind === 'log') { if (!d.log || x.period > d.log.period) d.log = x; }
+        else if (d[x.kind]) d[x.kind][String(x.ref_id)] = x;
+      });
+      from += 1000;
+    } while ((r.data || []).length === 1000);
+    var first = _cf2On !== true;
+    _cf2On = true;
+    var changed = first || JSON.stringify(d) !== JSON.stringify(ent.data || null);
+    ent.data = d;
+    ent.at = Date.now();
+    if (changed && String(_editProjectId) === k) { if (!_xcImp) renderProjectCorList(); renderProjectTmList(); }
+  } catch (e) {
+    console.warn('[cfile2] load', e && e.message ? e.message : e);
+    ent.at = Date.now();
+  } finally {
+    ent.loading = false;
+  }
+}
+
+// 'none' | 'filing' | 'filed' | 'skipped' | 'failed'
+function cf2State(r) {
+  if (!r) return 'none';
+  if (r.state === 'failed' || r.state === 'skipped' || r.state === 'filed') return r.state;
+  return (r.state === 'queued' && r.last_error) ? 'failed' : 'filing';
+}
+
+function cf2FilingPill(r) {
+  return cfPill('#F1EFE8', '#5F5E5A', 'Filing\u2026', (r && r.last_error)
+    ? 'Trying again: ' + r.last_error
+    : 'Goes to SharePoint within a few minutes while someone in the office has KMI.Build open on a computer.');
+}
+
+function cf2TmKind(t, d) {
+  var s = cf2State(d.tm[String(t.id)]);
+  if (s === 'none') return CF2_TICKET_STATUSES.indexOf(t.status || 'Draft') !== -1 ? 'notfiled' : 'na';
+  return s === 'skipped' ? 'notfiled' : s;
+}
+
+function cf2TmCellHtml(t, d) {
+  var kind = cf2TmKind(t, d), r = d.tm[String(t.id)], f = r && r.sp_files && r.sp_files.pdf;
+  var act = cf2May('tm');
+  if (kind === 'filed') {
+    return cfLinkWrap(f && f.web_url, cfPill(r.note ? '#FAEEDA' : '#EAF3DE', r.note ? '#633806' : '#27500A', '\uD83D\uDCC1 Filed', [f && f.name, r.note].filter(Boolean).join('\n')));
+  }
+  if (kind === 'filing') return cf2FilingPill(r);
+  if (kind === 'failed') return cfPill('#FCEBEB', '#791F1F', '\u26A0 Failed', (r && r.last_error) || '') + (act ? cfBtn('Retry', 'cf2Request(\'tm\',' + Number(t.id) + ')') : '');
+  if (kind === 'notfiled') {
+    var signed = CF2_TICKET_STATUSES.indexOf(t.status || 'Draft') !== -1;
+    return '<span style="font-size:11px;color:#999"' + (r && r.note ? ' title="' + corEsc(r.note) + '"' : '') + '>Not filed</span>' + (act && signed ? cfBtn('File now', 'cf2Request(\'tm\',' + Number(t.id) + ')') : '');
+  }
+  return '<span style="color:#bbb">\u2014</span>';
+}
+
+// The CSV chip beside a COR's own SharePoint pill.
+function cf2CorKind(c, d) {
+  var s = cf2State(d.fnd[String(c.id)]);
+  if (s !== 'none') return s;
+  var st = c.status || 'Draft';
+  return st === (corIsBackCharge(c.corType) ? 'Approved' : 'Pending') ? 'notfiled' : 'na';
+}
+function cf2CorChipHtml(c) {
+  if (_cf2On !== true) return '';
+  var d = cf2Data(c.projectId), kind = cf2CorKind(c, d), r = d.fnd[String(c.id)];
+  if (kind === 'na') return '';
+  var st = c.status || 'Draft';
+  var act = cf2May('fnd') && (st === 'Approved' || (st === 'Pending' && !corIsBackCharge(c.corType)));
+  var files = (r && r.sp_files) || {}, names = ['header', 'detail'].map(function(k){ return files[k] && files[k].name; }).filter(Boolean).join('\n');
+  var pill = function(bg, fg, label, title, click) {
+    return ' <span' + (click ? ' role="button" style="cursor:pointer" onclick="event.stopPropagation();cf2Request(\'fnd\',' + Number(c.id) + ')"' : '') + '>' + cfPill(bg, fg, label, title) + '</span>';
+  };
+  if (kind === 'filed') {
+    return ' ' + cfLinkWrap(r.sp_folder_url, cfPill(r.note ? '#FAEEDA' : '#EAF3DE', r.note ? '#633806' : '#27500A', 'CSV', 'Foundation files:\n' + names + (r.note ? '\n\nCheck: ' + r.note : '')));
+  }
+  if (kind === 'filing') return pill('#F1EFE8', '#5F5E5A', 'CSV\u2026', 'Foundation files are on their way to SharePoint');
+  if (kind === 'skipped') return pill('#FAEEDA', '#633806', 'CSV skipped', 'Foundation files not filed: ' + (r.note || '') + (act ? '\n\nClick to try again' : ''), act);
+  if (kind === 'failed') return pill('#FCEBEB', '#791F1F', '\u26A0 CSV', 'Foundation files not filed: ' + (r.last_error || '') + (act ? '\n\nClick to try again' : ''), act);
+  return pill('#fff;border:1px solid #ddd', '#999', 'CSV', 'Foundation files not in SharePoint yet' + (act ? '. Click to file them' : ''), act);
+}
+
+function cf2LogRender(pid) {
+  var btn = g('nprj-cor-log-btn'); if (!btn) return;
+  var el = g('nprj-cor-log-filed');
+  if (!el) {
+    el = document.createElement('span');
+    el.id = 'nprj-cor-log-filed';
+    el.style.cssText = 'white-space:nowrap;font-size:11px';
+    btn.parentNode.insertBefore(el, btn);
+  }
+  var r = (pid && _cf2On !== false) ? cf2Data(pid).log : null, s = cf2State(r), f = r && r.sp_files && r.sp_files.pdf;
+  if (_cf2On !== true || s === 'none' || s === 'skipped') { el.innerHTML = ''; return; }
+  if (s === 'filed') {
+    el.innerHTML = cfLinkWrap(f && f.web_url, cfPill('#EAF3DE', '#27500A', 'Log filed ' + corEsc(new Date(r.filed_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })), (f && f.name) || ''));
+  } else if (s === 'filing') el.innerHTML = cfPill('#F1EFE8', '#5F5E5A', 'Log filing\u2026', r.last_error ? 'Trying again: ' + r.last_error : 'The new log goes to SharePoint within a few minutes');
+  else el.innerHTML = cfPill('#FCEBEB', '#791F1F', '\u26A0 Log not filed', r.last_error || '') + (cf2May('log') ? cfBtn('Retry', 'cf2Request(\'log\',' + Number(pid) + ')') : '');
+}
+
+// File now, Retry, and the log after someone downloads it.
+async function cf2Request(kind, id, quiet) {
+  if (!supabaseClient || _cf2On === false) return;
+  var pid = _editProjectId;
+  try {
+    await _cf2Rpc('kmi_co_filing_request', { p_kind: kind, p_ref_id: Number(id) });
+  } catch (e) {
+    if (quiet) console.warn('[cfile2] request', e); else alert('Could not file it: ' + (e.message || e));
+    return;
+  }
+  if (!quiet) showToast('On its way to SharePoint.', 'success');
+  var ent = _cf2Cache[String(pid)]; if (ent) ent.at = 0;
+  await cf2Load(pid);
+  await cf2Sweep(true);
+}
+
+// ── Building the files ─────────────────────────────────────────────────
+// Run something with a few fresh records in place of this page's own copies.
+// It must not wait for anything: the copies go back before it returns.
+function _cf2With(tables, fn) {
+  var keep = {};
+  Object.keys(tables).forEach(function(k){ keep[k] = db[k]; db[k] = tables[k]; });
+  try { return fn(); } finally { Object.keys(keep).forEach(function(k){ db[k] = keep[k]; }); }
+}
+
+async function _cf2Rows(table, col, val) {
+  var r = await supabaseClient.from(table).select('*').eq(col, val).limit(1000);
+  if (r.error) throw new Error(r.error.message);
+  return r.data || [];
+}
+async function _cf2One(table, id) { return id == null ? null : ((await _cf2Rows(table, 'id', id))[0] || null); }
+
+async function _cf2BuildTicket(row) {
+  var raw = await _cf2One('kmi_tm_tickets', row.r_ref_id);
+  if (!raw) return { skip: 'The ticket was deleted.' };
+  var t = fromSBTmTicket(raw);
+  if (CF2_TICKET_STATUSES.indexOf(t.status) === -1) return { skip: 'The ticket is no longer signed (' + (t.status || 'Draft') + ').' };
+  var pr = await _cf2One('kmi_projects', raw.project_id);
+  if (!pr) throw new Error('The ticket\'s project could not be read');
+  await _tmAttFetch(t.id);          // a list that can't be read must not pass for "no attachments"
+  var doc = _cf2With({ tmTickets: [t], projects: [fromSBProject(pr)] }, function(){ return buildTmTicketPDF(t.id); });
+  if (!doc) throw new Error('The ticket PDF could not be built');
+  // The signed paper copy is the point of the file: never file without it.
+  if (t.uploadedSignedFile && !(await _appendUploadedFileToJsPdf(doc, t.uploadedSignedFile))) throw new Error('The signed copy could not be read');
+  await _tmAttAppendAllToJsPdf(doc, t);
+  var miss = doc._cf2Missing || 0;
+  if (miss && Number(row.r_tries) < 2) throw new Error(miss + ' attachment' + (miss === 1 ? '' : 's') + ' could not be read');
+  return { doc: doc, note: miss ? miss + ' attachment' + (miss === 1 ? '' : 's') + ' could not be read; the PDF has a page that says so.' : null };
+}
+
+// Always the standard log, Approved and Pending, whatever boxes a download had ticked.
+async function _cf2BuildLog(row) {
+  var pr = await _cf2One('kmi_projects', row.r_ref_id);
+  if (!pr) return { skip: 'The project was deleted.' };
+  var cors = (await _cf2Rows('kmi_cors', 'project_id', row.r_ref_id)).map(fromSBCor);
+  var tables = { cors: cors };
+  if (pr.customer_id != null) {
+    var cu = await _cf2One('kmi_customers', pr.customer_id);
+    if (cu) tables.customers = [fromSBCustomer(cu)];
+  }
+  var doc = _cf2With(tables, function(){ return buildCorLogPDF(fromSBProject(pr), ['Approved', 'Pending'], true); });
+  if (!doc) throw new Error('The log could not be built');
+  return { doc: doc };
+}
+
+async function _cf2BuildFoundation(row) {
+  var raw = await _cf2One('kmi_cors', row.r_ref_id);
+  if (!raw) return { skip: 'The COR was deleted.' };
+  var c = fromSBCor(raw), bc = corIsBackCharge(c.corType), st = c.status || 'Draft';
+  if (!(st === 'Approved' || (st === 'Pending' && !bc))) return { skip: 'The COR is ' + st + ' now.' };
+  var pr = await _cf2One('kmi_projects', raw.project_id);
+  if (!pr) throw new Error('The COR\'s project could not be read');
+  var p = fromSBProject(pr);
+  // fromSBProject shows a blank code as 4000. Nobody is here to check that, so blank stays blank.
+  p.coDefaultLaborCostCode    = String(pr.co_default_labor_cost_code || '').trim();
+  p.coDefaultMaterialCostCode = String(pr.co_default_material_cost_code || '').trim();
+  p.coDefaultSubCostCode      = String(pr.co_default_sub_cost_code || '').trim();
+  var budgets = (await _cf2Rows('kmi_project_budgets', 'project_id', raw.project_id)).map(fromSBProjBudget);
+  return _cf2With({ projectBudgets: budgets }, function(){
+    var v = corValidateForFoundationExport(c, p), stop = v.errors.slice(), warn = v.warnings.slice();
+    if (!bc) {
+      var built = corBuildFoundationDetailRows(c, p);
+      if (!p.coDefaultMaterialCostCode && built.unmappedMaterials.length) stop.push('Default material cost code is not set on the project.');
+      // Left-out or wrongly split equipment would put the wrong cost into Foundation.
+      warn = warn.filter(function(w){
+        var eq = /^(This COR has equipment|Some equipment split|Equipment cost split)/.test(w);
+        if (eq) stop.push(w);
+        return !eq && !/^Default material cost code is not set/.test(w);
+      });
+    }
+    if (stop.length) return { skip: stop.join(' ') };
+    var files = [{ role: 'header', text: bgRowsToCSV([corBuildFoundationHeaderRow(c, p)]) }];
+    if (!bc) files.push({ role: 'detail', text: bgRowsToCSV(corBuildFoundationDetailCsvRows(c, p)) });
+    return { files: files, note: warn.join(' ') || null };
+  });
+}
+
+// A page in the background gets no animation frames, and the PDF reader waits for them.
+function _cf2Frames() {
+  var orig = window.requestAnimationFrame;
+  var mine = function(cb) {
+    if (!document.hidden) return orig.call(window, cb);
+    var ch = new MessageChannel();
+    ch.port1.onmessage = function(){ cb(performance.now()); };
+    ch.port2.postMessage(0);
+    return 0;
+  };
+  window.requestAnimationFrame = mine;
+  return function(){ if (window.requestAnimationFrame === mine) window.requestAnimationFrame = orig; };
+}
+
+// Build one and hand it in. True when a file went to the worker.
+async function _cf2Do(row) {
+  var kind = row.r_kind, key = { p_kind: kind, p_ref_id: row.r_ref_id, p_period: row.r_period, p_seq: row.r_seq };
+  var restore = _cf2Frames(), timer = null;
+  try {
+    var work = kind === 'tm' ? _cf2BuildTicket(row) : kind === 'log' ? _cf2BuildLog(row) : _cf2BuildFoundation(row);
+    var out = await Promise.race([work, new Promise(function(_, no){ timer = setTimeout(function(){ no(new Error('Building the file took too long')); }, 240000); })]);
+    if (out.skip) { await _cf2Rpc('kmi_co_filing_skip', Object.assign({ p_reason: out.skip }, key)); return false; }
+    var files = out.files, path = null;
+    if (out.doc) {
+      path = 'co-filing/' + kind + '/' + row.r_ref_id + '/' + row.r_seq + '-' + Date.now() + '.pdf';
+      var up = await supabaseClient.storage.from(PROJECT_FILES_BUCKET).upload(path, out.doc.output('blob'), { contentType: 'application/pdf', upsert: false });
+      if (up && up.error) throw new Error(up.error.message);
+      files = [{ role: 'pdf', path: path }];
+    }
+    var res = await _cf2Rpc('kmi_co_filing_submit', Object.assign({ p_files: files, p_note: out.note || null }, key));
+    if (res === 'already' && path) { try { await supabaseClient.storage.from(PROJECT_FILES_BUCKET).remove([path]); } catch (e2) {} }
+    return res === 'queued';
+  } catch (e) {
+    console.warn('[cfile2] ' + kind + ' ' + row.r_ref_id, e);
+    if (_cf2On !== false) { try { await _cf2Rpc('kmi_co_filing_render_failed', Object.assign({ p_error: (e && e.message) || String(e) }, key)); } catch (e3) {} }
+    return false;
+  } finally {
+    clearTimeout(timer);
+    restore();
+  }
+}
+
+// Once a minute on every open office page: take what is due, one at a time.
+async function cf2Sweep(now) {
+  if (_cf2Busy || _cf2On === false || !supabaseClient || !cf2May('tm') || _isMobile || _syncing) return;
+  if (!window.jspdf || !window.jspdf.jsPDF) return;
+  _cf2Busy = true;
+  var sent = 0;
+  try {
+    for (var i = 0; i < 10; i++) {
+      if (!now && !document.hidden && Date.now() - _cf2LastInput < 5000) break;   // someone is working on this page
+      var rows = await _cf2Rpc('kmi_co_filing_render_claim');
+      if (!rows || !rows.length) break;
+      if (await _cf2Do(rows[0])) sent++;
+    }
+  } catch (e) {
+    console.warn('[cfile2] sweep', e && e.message ? e.message : e);
+  } finally {
+    _cf2Busy = false;
+  }
+  if (sent) {
+    try {
+      var p = supabaseClient.functions.invoke('cor-filing', { body: {} });
+      if (p && p.catch) p.catch(function(e){ console.warn('[cfile2] kick', e); });
+    } catch (e) { console.warn('[cfile2] kick', e); }
+    [6000, 20000, 45000].forEach(function(ms){ setTimeout(function(){ cf2Refresh(true); }, ms); });
+  }
+}
+
+// Keep the open project's pills moving while something is on its way.
+function cf2Refresh(force) {
+  var ent = _editProjectId ? _cf2Cache[String(_editProjectId)] : null;
+  if (!ent || !ent.data) return;
+  var open = force || cf2State(ent.data.log) === 'filing' || ['tm', 'fnd'].some(function(k){
+    return Object.keys(ent.data[k]).some(function(id){ return cf2State(ent.data[k][id]) === 'filing'; });
+  });
+  if (open) cf2Load(_editProjectId);
+}
+
+// This page just changed something that is due soon: look again once its wait is over.
+function cf2Soon(pid) {
+  var ent = _cf2Cache[String(pid || '')]; if (ent) ent.at = 0;
+  setTimeout(function(){ cf2Refresh(true); }, 2000);
+  [35000, 125000].forEach(function(ms){ setTimeout(function(){ cf2Sweep(); }, ms); });
+}
+
+function cf2Start() {
+  if (_cf2Timer) return;
+  ['keydown', 'pointerdown', 'wheel'].forEach(function(n){
+    window.addEventListener(n, function(){ _cf2LastInput = Date.now(); }, { capture: true, passive: true });
+  });
+  _cf2Timer = setInterval(function(){ cf2Sweep(); cf2Refresh(false); }, 60000);
+  setTimeout(function(){ cf2Sweep(); }, 20000);
 }
 
 // ── COR form: File name field ─────────────────────────────────────────
@@ -26504,8 +26849,12 @@ function renderProjectTmList() {
   if (suBtn)  suBtn.disabled  = false;
 
   var statusFilter = (g('nprj-tm-status-filter') && g('nprj-tm-status-filter').value) || '';
+  var cf2d = cf2Data(pid), cf2on = _cf2On === true, ff = g('nprj-tm-filing-filter');   // CFILE2
+  if (ff) ff.style.display = cf2on ? '' : 'none';
+  var filingFilter = (cf2on && ff && ff.value) || '';
   var rows = (db.tmTickets || []).filter(function(t){
     if (String(t.projectId) !== String(pid)) return false;
+    if (filingFilter && cf2TmKind(t, cf2d) !== filingFilter) return false;   // CFILE2
     if (statusFilter) {
       if (statusFilter === 'Rolled into COR') {
         if (!t.corId) return false;
@@ -26526,12 +26875,13 @@ function renderProjectTmList() {
     _tmProjTh('hours',        'Hours (ST/OT/DT)') +
     _tmProjTh('status',       'Status') +
     _tmProjTh('creator',      'Created by') +
+    (cf2on ? '<th style="padding:8px 10px;text-align:left">SharePoint</th>' : '') +   // CFILE2
     '<th style="padding:8px 10px;text-align:left">Actions</th>';
 
   if (!rows.length) {
     el.innerHTML = '<table style="width:100%;font-size:13px"><thead><tr style="background:#f5f5f5">' + head +
-      '</tr></thead><tbody><tr><td colspan="7" style="text-align:center;color:#aaa;padding:24px;font-size:13px">' +
-      (statusFilter ? ('No ' + tmEsc(statusFilter) + ' tickets on this project.') : 'No T&amp;M tickets on this project yet.') +
+      '</tr></thead><tbody><tr><td colspan="8" style="text-align:center;color:#aaa;padding:24px;font-size:13px">' +
+      (filingFilter ? 'No tickets match the filters.' : statusFilter ? ('No ' + tmEsc(statusFilter) + ' tickets on this project.') : 'No T&amp;M tickets on this project yet.') +
       '</td></tr></tbody></table>';
     return;
   }
@@ -26559,6 +26909,7 @@ function renderProjectTmList() {
       '<td style="padding:8px 10px;font-family:monospace">' + hoursCell + '</td>' +
       '<td style="padding:8px 10px">' + tmStatusBadge(t) + '</td>' +
       '<td style="padding:8px 10px;color:#555">' + tmEsc(creatorName) + '</td>' +
+      (cf2on ? '<td style="padding:8px 10px;white-space:nowrap">' + cf2TmCellHtml(t, cf2d) + '</td>' : '') +   // CFILE2
       '<td style="padding:8px 10px;white-space:nowrap">' + actions + '</td>' +
       '</tr>';
   }).join('');
@@ -26741,11 +27092,12 @@ function generateCorLogPDF() {
 
   closeModal();
   buildCorLogPDF(p, statuses);
+  if (cf2May('log')) cf2Request('log', p.id, true);   // CFILE2: a download files the standard log too
 }
 
 // Build the Change Order Log PDF. `statuses` is the array of status strings
 // to display; the contract summary is computed from the displayed rows only.
-function buildCorLogPDF(p, statuses) {
+function buildCorLogPDF(p, statuses, returnDoc) {   // CFILE2: returnDoc hands the PDF back instead of saving it
   if (!window.jspdf || !window.jspdf.jsPDF) { alert('PDF library still loading. Try again in a moment.'); return; }
   var jsPDF = window.jspdf.jsPDF;
   var doc = new jsPDF({ unit:'pt', format:'letter' });
@@ -26949,6 +27301,7 @@ function buildCorLogPDF(p, statuses) {
   ln(BOX_X, ry, BOX_X + BOX_W, ry, 0.5, [180,180,180]);
   sumRow('Pending Contract Amount', pendingContract, true, [150, 120, 40]); // bronze/gold accent
 
+  if (returnDoc) return doc;   // CFILE2
   var fname = (p.number || 'project') + '_ChangeOrderLog.pdf';
   doc.save(fname);
 }
@@ -69155,7 +69508,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-28-PICKACTIVE1';   // PICKACTIVE1: team and estimator lists leave out inactive people, was 2026-12-28-USERDEL1
+var KMI_BUILD = '2026-12-28-CFILE2';   // CFILE2: signed tickets, the CO log and Foundation CSVs file themselves in SharePoint, was 2026-12-28-PICKACTIVE1
 
 var _kmiSessionId = (function(){
   try {
@@ -71891,6 +72244,7 @@ function _dpStartTimer() {
   document.addEventListener('visibilitychange', function(){ kmiAccessCheck(); });   // USERSTATUS1
   window.addEventListener('focus',  function(){ kmiDeltaPull('focus'); kmiAccessCheck(); });
   window.addEventListener('online', function(){ kmiDeltaPull('online'); });
+  cf2Start();   // CFILE2
 }
 
 // ── VG1: Version guard (T&M tickets + CORs) ─────────────────────────
