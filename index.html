@@ -4744,7 +4744,7 @@ function loadDB() {
 var DB_TRANSIENT = {
   projectOverview: true,   // read-only view, never written back
   apInvoices:      true,   // 2.13M
-  apInvoiceLog:    true,   // 1.49M — append-only audit trail
+  apInvoiceLog:    true,   // this tab's own new entries only (APHIST1)
   apInvoiceLines:  true,   // 0.39M
   bidInbox:        true    // 0.74M across 18 rows, raw email bodies
 };
@@ -58675,7 +58675,7 @@ async function renderApChecks(){
       h+='<div style="background:#fdeceb;border:1px solid #E24B4A;color:#A32D2D;border-radius:6px;padding:10px 12px;margin-bottom:14px;font-size:13px">'
        + '<strong>'+dup.data.length+' invoice(s) appear to have been paid more than once.</strong><br>';
       dup.data.slice(0,8).forEach(function(d){
-        h+='<div style="font-size:12px;margin-top:4px">'+escapeHtml(d.vendor_no||'')+' '+escapeHtml(d.invoice_no||'')+' \u2014 '+_apChkMoney(d.total_paid)+' on checks '+escapeHtml(d.detail||'')+'</div>';
+        h+='<div style="font-size:12px;margin-top:4px">'+escapeHtml(d.vendor_no||'')+' '+escapeHtml(d.invoice_no||'')+(d.invoice_date?' dated '+escapeHtml(d.invoice_date):'')+' \u2014 '+_apChkMoney(d.total_paid)+' on checks '+escapeHtml(d.detail||'')+'</div>';
       });
       h+='</div>';
     }
@@ -58998,10 +58998,42 @@ function _apLogTs(e){
 // through apRevertExport, which writes an 'export_reverted' entry; any revert
 // at or after the last export clears the block.
 // Returns {batchId, when} when the invoice is already out, or null.
+//
+// APHIST1: the entries come from _apLoadExportLog (server, only the invoices
+// on the export screen) plus this tab's own entries, which may not have reached
+// the server yet. Callers must load first: an invoice that hasn't been checked
+// is blocked by _apExportBlockers, never treated as clear.
+var _apExpLog = {};   // invoice id -> its 'exported' / 'export_reverted' entries
+async function _apLoadExportLog(ids){
+  if(!supabaseClient) throw new Error('not connected to the database');
+  var want=[], got={};
+  (ids||[]).forEach(function(x){ x=String(x); if(!got[x]){ got[x]=[]; want.push(x); } });
+  want.forEach(function(x){ delete _apExpLog[x]; });   // unchecked until the server answers
+  for(var c=0;c<want.length;c+=50){
+    var part=want.slice(c,c+50);
+    // A sign-in that has lapsed can come back as "no rows" instead of an error,
+    // so make sure the invoices themselves are readable before trusting it.
+    var chk=await supabaseClient.from('kmi_ap_invoices').select('id').in('id', part);
+    if(!chk || chk.error) throw new Error((chk&&chk.error&&chk.error.message)||'no answer from the database');
+    if((chk.data||[]).length<part.length) throw new Error((part.length-(chk.data||[]).length)+' invoice(s) could not be read from the database');
+    for(var from=0;;from+=1000){
+      var r=await supabaseClient.from('kmi_ap_invoice_log').select('id,invoice_id,ts,actor,action,detail')
+        .in('invoice_id', part).in('action', ['exported','export_reverted'])
+        .order('id',{ascending:true}).range(from,from+999);
+      if(!r || r.error) throw new Error((r&&r.error&&r.error.message)||'no answer from the database');
+      var rows=r.data||[];
+      rows.forEach(function(x){ if(got[String(x.invoice_id)]) got[String(x.invoice_id)].push(fromSBApLog(x)); });
+      if(rows.length<1000) break;
+    }
+  }
+  want.forEach(function(x){ _apExpLog[x]=got[x]; });
+}
 function _apPriorExport(inv){
   if(!inv) return null;
   var idStr=String(inv.id), lastExp=null, lastRev=null;
-  (db.apInvoiceLog||[]).forEach(function(e){
+  var known=_apExpLog[idStr]||[], seen={};
+  known.forEach(function(e){ seen[String(e.id)]=true; });
+  known.concat((db.apInvoiceLog||[]).filter(function(e){ return !seen[String(e.id)]; })).forEach(function(e){
     if(String(e.invoiceId)!==idStr) return;
     var t=_apLogTs(e);
     if(e.action==='exported'){ if(!lastExp || t>lastExp.t) lastExp={t:t,e:e}; }
@@ -59015,6 +59047,7 @@ function _apPriorExport(inv){
 
 function _apExportBlockers(inv){
   var out=[];
+  if(!_apExpLog[String(inv.id)]) out.push('Export history not checked yet');   // APHIST1
   var _prior=_apPriorExport(inv);
   if(_prior){
     out.push('Already exported to Foundation'+
@@ -59102,9 +59135,25 @@ function apBuildFoundationCSV(invoices){
 }
 
 // ── Export checklist modal ──────────────────────────────────────────
-function apOpenExportModal(){
-  if(!_apIsAcct()) return;
-  var cands=_apRegScopedBase().filter(function(i){ return i.status==='approved'; })
+// APHIST1: reads the export history of the waiting invoices first. If that
+// can't be read, nothing is listed: a missing history used to look the same as
+// "never exported".
+var _apExpOpening=false;
+async function apOpenExportModal(){
+  if(!_apIsAcct() || _apExpOpening) return;
+  var approved=function(){ return _apRegScopedBase().filter(function(i){ return i.status==='approved'; }); };
+  _apExpOpening=true;
+  _apExpNotice('Checking which invoices have already gone to Foundation\u2026', false);
+  try{ await _apLoadExportLog(approved().map(function(i){ return i.id; })); }
+  catch(e){
+    console.warn('export history:',e);
+    if(g('ap-export-modal')) _apExpNotice('Couldn\u2019t check which invoices have already gone to Foundation, so nothing can be exported right now.', true);
+    return;
+  }
+  finally{ _apExpOpening=false; }
+  if(!g('ap-export-modal')) return;   // closed while checking
+  apCloseExportModal();
+  var cands=approved()
     .sort(function(a,b){ return String(_apInvDateISO(a)).localeCompare(String(_apInvDateISO(b))); });
   var ov=document.createElement('div');
   ov.id='ap-export-modal';
@@ -59135,18 +59184,48 @@ function apOpenExportModal(){
     '<div style="overflow:auto;flex:1"><table style="width:100%;border-collapse:collapse;font-size:12.5px"><thead><tr>'+
       ['','Vendor','Invoice #','Job','Amount','Status'].map(function(h){return '<th style="text-align:'+(h==='Amount'?'right':'left')+';padding:8px 9px;background:#f6f7fa;color:#555;font-size:10.5px;text-transform:uppercase;letter-spacing:.4px;border-bottom:1px solid #e3e6ee;position:sticky;top:0">'+h+'</th>';}).join('')+
       '</tr></thead><tbody>'+rowsHtml+'</tbody></table></div>'+
-    '<div style="padding:13px 20px;border-top:1px solid #eef0f4;display:flex;justify-content:flex-end;gap:10px"><button class="btn" onclick="apCloseExportModal()">Cancel</button><button class="btn" style="background:#3B6D11;color:#fff;border-color:#3B6D11" onclick="apDoExport()"'+(okCount?'':' disabled')+'>Download CSV &amp; mark exported</button></div>'+
+    '<div style="padding:13px 20px;border-top:1px solid #eef0f4;display:flex;justify-content:flex-end;gap:10px"><button class="btn" onclick="apCloseExportModal()">Cancel</button><button class="btn" style="background:#3B6D11;color:#fff;border-color:#3B6D11" onclick="apDoExport(this)"'+(okCount?'':' disabled')+'>Download CSV &amp; mark exported</button></div>'+
   '</div>';
   document.body.appendChild(ov);
 }
 function apCloseExportModal(){ var m=g('ap-export-modal'); if(m) m.remove(); }
+function _apExpNotice(msg, retry){   // APHIST1
+  apCloseExportModal();
+  var ov=document.createElement('div');
+  ov.id='ap-export-modal';
+  ov.style.cssText='position:fixed;inset:0;background:rgba(20,24,45,.55);z-index:9999;display:flex;align-items:center;justify-content:center;padding:24px';
+  ov.innerHTML='<div style="background:#fff;border-radius:12px;max-width:460px;width:100%;padding:22px 24px;box-shadow:0 20px 60px rgba(0,0,0,.3)">'+
+    '<div style="font-size:16px;font-weight:700;color:var(--kmi);margin-bottom:8px">Export to Foundation</div>'+
+    '<div style="font-size:13px;color:'+(retry?'#b23636':'#555')+'">'+apEsc(msg)+'</div>'+
+    '<div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px"><button class="btn" onclick="apCloseExportModal()">Cancel</button>'+
+    (retry?'<button class="btn" style="background:var(--kmi);color:#fff;border-color:var(--kmi)" onclick="apOpenExportModal()">Try again</button>':'')+'</div></div>';
+  document.body.appendChild(ov);
+}
 
-async function apDoExport(){
+var _apExporting=false;
+async function apDoExport(btn){   // APHIST1: one run at a time, now that it waits on the server first
+  if(_apExporting) return;
+  _apExporting=true;
+  if(btn) btn.disabled=true;
+  try{ await _apDoExportRun(); }
+  finally{ _apExporting=false; if(btn) btn.disabled=false; }
+}
+async function _apDoExportRun(){
   var ids=Array.prototype.map.call(document.querySelectorAll('.ap-exp-cb:checked'), function(c){ return c.value; });
   if(!ids.length){ alert('Select at least one invoice to export.'); return; }
   var invoices=ids.map(function(id){ return (db.apInvoices||[]).find(function(x){return String(x.id)===String(id);}); })
     .filter(Boolean)
     .sort(function(a,b){ return String(_apInvDateISO(a)).localeCompare(String(_apInvDateISO(b))); });
+  // APHIST1: ask the server again right before the file is made, so an export
+  // done on another computer since this list opened is caught.
+  try{ await _apLoadExportLog(ids); }
+  catch(e){
+    console.warn('export history:',e);
+    alert('Couldn\u2019t check which invoices have already gone to Foundation, so nothing was exported. Try again in a minute.');
+    return;
+  }
+  if(!g('ap-export-modal')) return;   // cancelled while checking
+  for(var n=0;n<invoices.length;n++){ if(invoices[n].status!=='approved' || invoices[n].voidedAt){ alert('\u201c'+(apVendorDisplayName(invoices[n])||invoices[n].vendorName)+' '+invoices[n].invoiceNo+'\u201d is no longer waiting to export. Close this list and open it again.'); return; } }
   // final guard
   for(var k=0;k<invoices.length;k++){ if(_apExportBlockers(invoices[k]).length){ alert('“'+(apVendorDisplayName(invoices[k])||invoices[k].vendorName)+' '+invoices[k].invoiceNo+'” can\u2019t be exported:\n\n\u2022 '+_apExportBlockers(invoices[k]).join('\n\u2022 ')); return; } }
 
@@ -68932,7 +69011,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-28-RENTLINK1';
+var KMI_BUILD = '2026-12-28-APHIST1';
 
 var _kmiSessionId = (function(){
   try {
@@ -72232,8 +72311,11 @@ function _bf2Entry(k) {
 
 // Background reads this user's role never needs. Empty set when nobody is
 // signed in yet, so an unknown user loads everything.
+// APHIST1: the AP history (kmi_ap_invoice_log) is never loaded here. The only
+// thing that reads it is the export check, which asks for just the invoices it
+// needs (_apLoadExportLog). db.apInvoiceLog holds this tab's own new entries.
 function _bf2SkipSet() {
-  var s = {};
+  var s = { apLog: true };
   if (typeof _currentUser === 'undefined' || !_currentUser) return s;
   var ap = hasRead('ap-invoices') || hasRead('ap-approvals') ||
            hasRead('ap-checks')   || hasRead('rental-review');
