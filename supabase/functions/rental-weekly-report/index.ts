@@ -57,7 +57,7 @@ import ExcelJS from "npm:exceljs@4.4.0";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY  = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-const APP_URL      = Deno.env.get("KMI_APP_URL") ?? "https://kmi.build";
+const APP_URL      = siteAddress(Deno.env.get("KMI_APP_URL"));
 const WAIT_FROM_DOW = 3, WAIT_FROM_HOUR = 15;  // Wednesday 3 PM Central: start checking for payroll
 const BACKSTOP_DOW = 4, BACKSTOP_HOUR = 9;     // Thursday 9 AM Central: send regardless
 const BACKSTOP_LAST_HOUR = 12;                 // ...retrying through noon if a wake-up was missed
@@ -73,6 +73,13 @@ function json(b: unknown, s = 200) {
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────────
+// RENTLINK1 (Dec 2026): the KMI_APP_URL setting once held its own name as well as
+// the address, which broke the email's link. Use only the https address in it,
+// without a page or trailing slash, and the live site when there is none.
+function siteAddress(setting: string | undefined): string {
+  const found = String(setting ?? "").match(/https:\/\/[a-z0-9.-]+(:\d+)?(\/[^\s"'<>?#]*)?/i);
+  return found ? found[0].replace(/\/+$/, "") : "https://kmi.build";
+}
 async function rest(path: string, init: RequestInit = {}) {
   const r = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
     ...init,
@@ -328,7 +335,9 @@ const LOGO_B64 = [
   "lIAAAAZ5EZnwAOF/MV5AENNN7HioRp8zC61HX4RtkSK1ML5K16ySUTLZ8CdUyNSu",
   "HPLezzhoNsaYHhH3j5011DY1MADZWjXiK7hnivTK644oqY8falSQX6UdZlmf+UyS",
   "v/LkNajkjyPMBclEkNSozchhZONOoJaFEexSTLMj9Q/URz0E8SPwtw3Va9Qka9Ut",
-  "8ktJ1j+U5GP5iuM9Xakz8gkYAAAAAr204sJys2+Du+jRdSiVxw1uJQnJMeTvrTyE",
+  "8ktJ1j+U5GP5iuM9Xakz8gkY",
+  "A".repeat(5),
+  "r204sJys2+Du+jRdSiVxw1uJQnJMeTvrTyE",
   "raovSXALCRi+KdlUvEGxqnatWLJia0ZIdIs1MuFtQ4nlSe0BUeA9m9raqtn3XUra",
   "rTHYZ9PfUy6XAeR7FJ40mWRkfCRkPGABaDoh+DlZ3mjnXLFXwtB0Q/Bys7zRzrlg",
   "NrgAAOFb3pFUekD36ru50d9otcVvekVR6QPfqu7nR32gMKhvuxZbUlhZoeZWTjai",
