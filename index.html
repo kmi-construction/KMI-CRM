@@ -2927,6 +2927,9 @@ body.kai-open #kai-panel{display:flex}
       <option>Admin</option><option>Project Manager</option><option>Project Coordinator</option>
       <option>Accounting</option><option>Superintendent</option><option>Foreman</option><option>Shop</option>
     </select>
+    <select class="fs" onchange="filterUsers()" id="usr-fst"><!-- USERSTATUS1 -->
+      <option value="">Active and inactive</option><option value="active">Active</option><option value="inactive">Inactive</option>
+    </select>
   </div>
   <div class="card" style="padding:0;overflow:hidden">
     <table><thead><tr><th>Name</th><th>Role</th><th>Email</th><th>Phone</th><th>Assigned opportunities</th><th>Actions</th></tr></thead>
@@ -5656,9 +5659,9 @@ async function loginAttempt() {
     } catch(e) { console.warn('legacy verify unavailable', e); }
   }
 
-  // Status may only be known from the server when db.users is empty.
-  var knownStatus = (u && u.status) || (legacyInfo && legacyInfo.status) || '';
-  if (knownStatus === 'inactive') { err.textContent = 'This account is inactive. Contact an administrator.'; return; }
+  // USERSTATUS1: only the server's answer counts. This browser's copy of the
+  // list can be old, and would keep out someone who was made active again.
+  if (kmiUserIsInactive(legacyInfo)) { err.textContent = 'This account is inactive. Contact an administrator.'; return; }
 
   var btn = document.querySelector('#login-overlay .login-btn');
   var btnTxt = btn ? btn.textContent : '';
@@ -6962,6 +6965,7 @@ async function bootSequence() {
     enforceSeedRoles();
     setSyncStatus('offline', 'Sign in to load data');
     setLoginFormState('ready');
+    _kmiShowSigninNote();   // USERSTATUS1
     return;
   }
 
@@ -38415,17 +38419,22 @@ function renderUsers() { filterUsers(); }
 function filterUsers() {
   var s  = (g('usr-s').value || '').toLowerCase();
   var rf = g('usr-fr').value;
+  var st = g('usr-fst').value;   // USERSTATUS1
   var f  = db.users.filter(function(u){
+    if (st && st !== (kmiUserIsInactive(u) ? 'inactive' : 'active')) return false;
     return (!s || (u.firstName+' '+u.lastName).toLowerCase().includes(s) || u.email.toLowerCase().includes(s) || u.role.toLowerCase().includes(s))
         && (!rf || u.role === rf);
   });
+  f.sort(function(a, b){ return (kmiUserIsInactive(a) ? 1 : 0) - (kmiUserIsInactive(b) ? 1 : 0); });   // USERSTATUS1: inactive people last
   g('usr-tbody').innerHTML = f.length ? f.map(function(u){
     var assigned = db.opportunities.filter(function(o){ return o.estimatorId === u.id; }).length;
     var ini = ((u.firstName||'')[0]||'').toUpperCase() + ((u.lastName||'')[0]||'').toUpperCase();
-    return '<tr>' +
+    var off = kmiUserIsInactive(u);   // USERSTATUS1
+    return '<tr' + (off ? ' style="background:#fafafa;color:#888"' : '') + '>' +
       '<td><div style="display:flex;align-items:center;gap:10px">' +
-        '<div style="width:32px;height:32px;border-radius:50%;background:var(--kmi);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:600;color:#fff;flex-shrink:0">' + ini + '</div>' +
-        '<div style="font-weight:600">' + u.firstName + ' ' + u.lastName + '</div></div></td>' +
+        '<div style="width:32px;height:32px;border-radius:50%;background:' + (off ? '#b4b2a9' : 'var(--kmi)') + ';display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:600;color:#fff;flex-shrink:0">' + ini + '</div>' +
+        '<div style="font-weight:600">' + u.firstName + ' ' + u.lastName + '</div>' +
+        (off ? '<span class="bdg bd-draft">Inactive</span>' : '') + '</div></td>' +
       '<td><span class="tbdg">' + u.role + '</span></td>' +
       '<td style="font-size:12px"><a href="mailto:' + u.email + '" style="color:var(--kmi)">' + u.email + '</a></td>' +
       '<td style="font-size:12px">' + (u.phone || '\u2014') + '</td>' +
@@ -38433,9 +38442,14 @@ function filterUsers() {
       '<td><div style="display:flex;gap:4px;flex-wrap:wrap">' +
         '<button class="btn btn-sm" onclick="showEditUser(' + u.id + ')">Edit</button>' +
         // USERPROV1: no auth account yet -> Send invite; otherwise a set-password link.
-        '<button class="btn btn-sm" onclick="adminSendInvite(' + u.id + ')" title="' +
+        (off ? '' : '<button class="btn btn-sm" onclick="adminSendInvite(' + u.id + ')" title="' +
           (u.authUserId ? 'Email a link to set a new password' : 'Create their sign-in account and email a set-password link') + '">' +
-          (u.authUserId ? 'Reset pw' : 'Send invite') + '</button>' +
+          (u.authUserId ? 'Reset pw' : 'Send invite') + '</button>') +
+        // USERSTATUS1: nobody gets the button on their own row.
+        (_currentUser && String(u.id) === String(_currentUser.id) ? ''
+          : '<button class="btn btn-sm" onclick="showUserActive(' + u.id + ',' + (off ? 'true' : 'false') + ')" title="' +
+            (off ? 'Let them sign in again' : 'Sign them out and block them from KMI.build') + '">' +
+            (off ? 'Make active' : 'Make inactive') + '</button>') +
         '<button class="btn btn-sm" style="color:#A32D2D" onclick="deleteUser(' + u.id + ')">Delete</button>' +
       '</div></td></tr>';
   }).join('') : '<tr><td colspan="6" style="text-align:center;padding:30px;color:#888">No users yet \u2014 <a href="#" onclick="showAddUser();return false" style="color:var(--kmi)">add your first user</a></td></tr>';
@@ -38650,6 +38664,135 @@ function deleteUser(id) {
   db.opportunities.forEach(function(o){ if(o.estimatorId===id) o.estimatorId=null; });
   saveDB(); renderUsers();
 }
+// ── USERSTATUS1: make a person inactive or active ─────────────────────────
+// The database does the change (kmi_set_user_active): active Admins only, and
+// never yourself. The normal save no longer carries a status (see toSBUser), so
+// a tab with an old copy of the list can't put one back. The same four words
+// count as inactive in the database (kmi_is_active_user).
+function kmiUserIsInactive(u) {
+  return /^(inactive|disabled|deleted|archived)$/i.test(String((u && u.status) || '').trim());
+}
+// What still carries this person's name, so the Admin can hand it on. Nothing
+// here is changed by the button.
+function _usrStillOn(u) {
+  var id = String(u.id), out = [];
+  var add = function(n, one, many){ if (n) out.push('<li>' + n + ' ' + (n === 1 ? one : many) + '</li>'); };
+  add(_projectsOnly().filter(function(p){
+    return p.status !== 'inactive' && (p.kmiAssignments || []).some(function(a){ return a && String(a.userId) === id; });
+  }).length, 'active project (KMI team)', 'active projects (KMI team)');
+  add((db.apInvoices || []).filter(function(i){
+    return String(i.approverId || '') === id && (i.status === 'pending' || i.status === 'hold') && !i.voidedAt;
+  }).length, 'AP invoice waiting for their approval', 'AP invoices waiting for their approval');
+  add((db.opportunities || []).filter(function(o){
+    return String(o.estimatorId || '') === id && !o.deletedAt && o.decision !== 'not-bidding' &&
+           o.outcomeStatus !== 'won' && o.outcomeStatus !== 'lost';
+  }).length, 'open bid as estimator', 'open bids as estimator');
+  add((db.meetingActionItems || []).filter(function(t){
+    return String(t.assigneeUserId || '') === id && !t.done && t.status !== 'done';
+  }).length, 'open task', 'open tasks');
+  return out;
+}
+function showUserActive(id, active) {
+  if (!requireFull('users', active ? 'make users active' : 'make users inactive')) return;
+  var u = db.users.find(function(x){ return String(x.id) === String(id); }); if (!u) return;
+  var name = _vendorEsc(((u.firstName || '') + ' ' + (u.lastName || '')).trim() || u.email);
+  var body;
+  if (active) {
+    body = '<div style="font-size:13px;line-height:1.6;margin-bottom:14px">' + name + (u.authUserId
+      ? ' can sign in again with the same password and gets the same access as before (' + _vendorEsc(u.role || 'no role') + ').'
+      : ' has no sign-in account yet. Click "Send invite" next to their name after this.') + '</div>';
+  } else {
+    var still = _usrStillOn(u);
+    body = '<ul style="font-size:13px;line-height:1.6;margin:0 0 14px 18px;padding:0">' +
+        '<li>They are signed out, within about a minute on a page they have open, and can\'t sign back in.</li>' +
+        '<li>Nothing is deleted. Their name stays on projects, tickets and invoices.</li>' +
+        '<li>You can make them active again here.</li></ul>' +
+      (still.length
+        ? '<div style="background:#FFF8E8;border:1px solid #EFE0B8;border-radius:7px;padding:11px 13px;margin-bottom:14px;font-size:12px;color:#6B5320;line-height:1.5">' +
+            '<strong>Still in their name, for you to hand on:</strong><ul style="margin:4px 0 0 18px;padding:0">' + still.join('') + '</ul></div>'
+        : '');
+  }
+  showModal('<button class="xbtn" onclick="closeModal()">&#215;</button>' +
+    '<div class="mt">Make ' + name + (active ? ' active?' : ' inactive?') + '</div>' +
+    '<div class="msb">' + _vendorEsc(u.role || '') + (u.email ? ' &middot; ' + _vendorEsc(u.email) : '') + '</div>' + body +
+    '<div id="usa-err" style="color:#A32D2D;font-size:12px;margin-bottom:8px"></div>' +
+    '<div class="mf"><button class="btn" onclick="closeModal()">Cancel</button>' +
+    '<button class="btn btn-p" id="usa-go" onclick="doUserActive(' + u.id + ',' + (active ? 'true' : 'false') + ')">' +
+    (active ? 'Make active' : 'Make inactive') + '</button></div>');
+}
+async function doUserActive(id, active) {
+  if (!requireFull('users', active ? 'make users active' : 'make users inactive')) return;
+  var btn = g('usa-go'), err = g('usa-err');
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving\u2026'; }
+  var d = null, why = 'offline';
+  try {
+    if (supabaseClient) {
+      var r = await supabaseClient.rpc('kmi_set_user_active', { p_user_id: String(id), p_active: !!active });
+      if (r.error) why = r.error.code === 'PGRST202' ? 'not_on' : (r.error.code || 'offline');
+      else { d = r.data || {}; why = d.reason || ''; }
+    }
+  } catch (e) {}
+  if (!d || !d.ok) {
+    var msg = {
+      forbidden: 'Only an active Admin can do this.',
+      self:      'You can\'t make yourself inactive. Ask another Admin.',
+      not_found: 'This person isn\'t saved on the server yet. Wait for the save to finish and try again.',
+      not_on:    'This isn\'t switched on in the database yet.',
+      offline:   'Can\'t reach the server. Nothing was changed. Check your connection and try again.'
+    }[why] || 'The server refused the change (' + why + '). Nothing was changed.';
+    if (err && err.isConnected) err.textContent = msg; else alert(msg);
+    if (btn) { btn.disabled = false; btn.textContent = active ? 'Make active' : 'Make inactive'; }
+    return;
+  }
+  var u = db.users.find(function(x){ return String(x.id) === String(id); });
+  if (u) u.status = d.status;
+  if (btn && btn.isConnected) closeModal();
+  _origSaveDB();   // this browser's copy only: the server already has it
+  try { renderUsers(); } catch (e) {}
+  showToast((u ? ((u.firstName || '') + ' ' + (u.lastName || '')).trim() : 'User') + ' is now ' + d.status, 'success');
+}
+
+// The other side: a person who was made inactive while signed in. The server
+// stops answering them at once; this tells them why, instead of leaving them on
+// empty pages. kmiAuthLink() is one small question about the caller's own row.
+var KMI_SIGNIN_NOTE_KEY = 'kmi_signin_note';
+var _kmiAccessLast = 0, _kmiAccessBusy = false;
+async function kmiAccessCheck(now) {
+  if (!_currentUser || !_kmiAuthSession || !supabaseClient || _kmiAccessBusy) return false;
+  if (!now && (document.visibilityState === 'hidden' || Date.now() - _kmiAccessLast < 50000)) return false;
+  _kmiAccessBusy = true;
+  _kmiAccessLast = Date.now();
+  try {
+    var link = await kmiAuthLink();
+    if (!link || link.reason !== 'inactive' || !_currentUser) return false;   // no answer is not a no
+    await kmiAccessEnded();
+    return true;
+  } finally { _kmiAccessBusy = false; }
+}
+// Signs them out, drops the copy of KMI data kept in this browser and starts
+// over at the sign-in screen, which says why.
+async function kmiAccessEnded() {
+  clearTimeout(saveDB._timer);
+  saveDB._requeue = false;
+  await kmiAuthSignOut();
+  _currentUser = null;
+  clearSession();
+  try {
+    sessionStorage.setItem(KMI_SIGNIN_NOTE_KEY, 'This account is inactive. Contact an administrator.');
+    localStorage.removeItem(DB_KEY);
+    localStorage.removeItem(KMI_CACHE_OWNER_KEY);
+  } catch (e) {}
+  window.location.replace(window.location.origin + window.location.pathname);
+}
+function _kmiShowSigninNote() {
+  try {
+    var n = sessionStorage.getItem(KMI_SIGNIN_NOTE_KEY);
+    if (!n) return;
+    sessionStorage.removeItem(KMI_SIGNIN_NOTE_KEY);
+    g('login-err').textContent = n;
+  } catch (e) {}
+}
+
 // ── USERPROV1: sign-in invites ───────────────────────────────────────────
 // Every path that used to hand out a legacy temp password now goes through the
 // user-provision Edge Function: it creates/links the Supabase Auth account and
@@ -38742,7 +38885,7 @@ async function adminSendInvite(id) {
   if (!requireFull('users', 'send sign-in invites')) return;
   var u = db.users.find(function(x){ return String(x.id) === String(id); }); if (!u) return;
   var name = ((u.firstName || '') + ' ' + (u.lastName || '')).trim() || u.email;
-  if (u.status === 'inactive') { alert(name + ' is inactive. Reactivate them before sending an invite.'); return; }
+  if (kmiUserIsInactive(u)) { alert(name + ' is inactive. Make them active before sending an invite.'); return; }
   var msg = u.authUserId
     ? 'Email ' + name + ' a link to set a new password?\n\nTheir current password keeps working until they use the link.'
     : 'Send ' + name + ' a sign-in invite?\n\nThis creates their sign-in account and emails a link to set their password. ' +
@@ -69011,7 +69154,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-28-APHIST1';
+var KMI_BUILD = '2026-12-28-USERSTATUS1';   // USERSTATUS1, was 2026-12-28-APHIST1
 
 var _kmiSessionId = (function(){
   try {
@@ -69792,7 +69935,8 @@ function toSBUser(r)    {
     // PFC1: password_hash / password_salt are never synced. Writes go
     // through kmi_set_legacy_password(); authenticated cannot read them.
     must_reset_password: !!r.mustResetPassword,
-    status:              r.status || 'active',
+    // USERSTATUS1: status is not sent. It changes only through
+    // kmi_set_user_active(); a new row starts 'active' in the database.
     // JSONB column. Stores either { data: '<dataURL>', w: <px>, h: <px> } or null.
     signature_image:     r.signatureImage || null,
     foundation_pm_code:  r.foundationPmCode || null
@@ -71741,8 +71885,10 @@ function _dpStartTimer() {
     var now = Date.now(), gap = now - _dpTick;
     _dpTick = now;
     kmiDeltaPull(gap > 180000 ? 'wake' : 'timer');
+    kmiAccessCheck();   // USERSTATUS1
   }, 60000);
-  window.addEventListener('focus',  function(){ kmiDeltaPull('focus'); });
+  document.addEventListener('visibilitychange', function(){ kmiAccessCheck(); });   // USERSTATUS1
+  window.addEventListener('focus',  function(){ kmiDeltaPull('focus'); kmiAccessCheck(); });
   window.addEventListener('online', function(){ kmiDeltaPull('online'); });
 }
 
@@ -72241,6 +72387,7 @@ async function pushToSupabase() {
     if (errs.length) {
       setSyncStatus('error', 'Sync error');
       showSBResult('Sync errors: ' + errs.join('; '), false);
+      kmiAccessCheck(true);   // USERSTATUS1
     } else {
       // RD1: baselines are set per table as each upsert succeeds, from
       // hashes captured BEFORE the request. Re-hashing everything here (the
@@ -72776,6 +72923,10 @@ async function _bf2PullImpl() {
       showSBResult('Error loading data: ' + e, false);
       return;
     }
+    // USERSTATUS1: everyone who is active can read their own row. If it isn't
+    // there, ask why before the empty answer replaces what is on screen.
+    if (_currentUser && !(users.data || []).some(function(x){ return String(x.id) === String(_currentUser.id); }) &&
+        await kmiAccessCheck(true)) return;
     // Vendor table errors are non-fatal — they may not exist yet on older
     // Supabase projects. If the tables aren't there or returned an error,
     // PRESERVE the local vendor data instead of wiping it (the user may have
