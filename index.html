@@ -6,7 +6,7 @@
 <title>KMI Construction CRM</title>
 <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABABAMAAABYR2ztAAAAGFBMVEX///////79/f34+PnW1ttqaogtLV0ZGU5Udn+RAAABrElEQVR42u2Tv24TQRCHvzkfKAXxjo1DReyLXR9/5BcIoqAPhR/Sz4CEeIBgpUICfBsrmFD4du8sBAh8S2EHOTmFMpW/dj79ZmdGCzt23CmCDPXW6idLjAzDrcIfSwy0/tciBkJGlDAF6Vloa2WhbTLkaCNUY145M4ZRPoYRD8Ywao55dCUwMMjHvsySRR8F10dhEDoAEUCW03yXr0482TT35NU0hyznnwBMQ/klUcA79WwNvhHCZ9M9AehE74O/SGpCdTb7ngDie4Szm2OCtVoSBBATri9mkxAV5AUg0HPV87oQTHXoPYDue/A1QZYyOzUAbesSrSd0XydkAtAu3/i6EF0c9bqP7Tq5vdTaHrovGUiZKSB4od4C1zr3pwDyBKnvAVrhaaZ2H0S7928kOCC4oqfiQB2aeAiedaUBe3bucXP3obCry5/hx8SG7NvefP7rMnz11/vpMuW8fGaKSUpjkmLVEkMreEQJnnJo9MA3tfECU8rD1sFvS3z1BoBmeHssYbW4B4uYQmRrTAAKjhVFgqfjMbr+ONs0UuzyENtIo4mk2O2r7dhxN/wFgSisC5/nyjYAAAAASUVORK5CYII=">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.121.0/dist/umd/supabase.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <!-- pdf-lib (Form-fill Round 2) — used to detect AcroForm fields on
@@ -1924,7 +1924,7 @@ body.kai-open #kai-panel{display:flex}
     <div class="sb-build" id="sb-build" title="Click to copy the build stamp" onclick="kmiCopyBuild()">build —</div>
     <div class="sb-row">
       <span class="sb-indicator" id="save-indicator">● Data saved</span>
-      <button class="sb-clear" onclick="clearAllData()">Clear data</button>
+      <button class="sb-clear" id="sb-clear-btn" onclick="clearAllData()" title="Remove the copy of KMI data kept in this browser and load it again" style="display:none">Reset this device</button><!-- QUICKFIX1 -->
     </div>
   </div>
 </div>
@@ -4779,11 +4779,17 @@ function saveDB() {
   }
 }
 
+// QUICKFIX1: Admin only (admin-sync, the same row as the Supabase connection
+// page). Drops the copy of the data kept in this browser and reloads the page,
+// so the next sign-in loads everything from the server. It never puts the
+// starter lists (DB_DEFAULTS) into a running session, where the next save
+// would sync them.
 function clearAllData() {
-  if (!confirm('Clear ALL data?\n\nThis permanently deletes all customers, project managers, users, opportunities, and proposals.')) return;
+  if (!requireFull('admin-sync', 'reset this device')) return;
+  if (!confirm('Reset this device?\n\nThis removes the copy of KMI data kept in this browser and loads it again from the server. Nothing is deleted from the server or from anyone else\u2019s device.\n\nA change made here that hasn\u2019t synced yet will be lost. You may need to sign in again.')) return;
+  clearTimeout(saveDB._timer);
   localStorage.removeItem(DB_KEY);
-  db = JSON.parse(JSON.stringify(DB_DEFAULTS));
-  nav('dashboard');
+  window.location.reload();
 }
 
 // One-time correction: the original grout/mortar bag capacities (mortar 28 /
@@ -6163,6 +6169,8 @@ function applyUserPermissions() {
   // PFC1: the Supabase connection button sits outside .sb .ni, so gate it here.
   var _sbBtn = g('sb-setup-btn');
   if (_sbBtn) _sbBtn.style.display = (canAccess('admin-sync') === 'none') ? 'none' : '';
+  var _clrBtn = g('sb-clear-btn');   // QUICKFIX1: same gate as clearAllData()
+  if (_clrBtn) _clrBtn.style.display = hasFull('admin-sync') ? '' : 'none';
   document.querySelectorAll('.sb .ni').forEach(function(el){
     var m = (el.getAttribute('onclick') || '').match(/nav\(\'([^\']+)\'\)/);
     if (!m) return;
@@ -38733,7 +38741,13 @@ var _newProjectFromOppId = null;
 // kick the user back to tab 1. Reset to 'details' on entry.
 var _npActiveTab = 'details';
 
-function getProj(id) { return db.projects.find(function(p){ return p.id === id; }); }
+// QUICKFIX1: ids are numbers on the records but arrive as text from dropdowns
+// and links, so compare them as text.
+function getProj(id) {
+  if (id === null || id === undefined || id === '') return undefined;
+  var k = String(id);
+  return db.projects.find(function(p){ return String(p.id) === k; });
+}
 
 // ═══ COST JOBS ═══════════════════════════════════════════════════════
 // Internal cost-tracking jobs live in db.projects tagged with
@@ -59663,7 +59677,7 @@ var _PROD_TYPE_STYLE = {
 function _prodItem(id) {
   return (db.prodItems || []).find(function(x){ return String(x.id) === String(id); }) || null;
 }
-function _prodEsc(s) { return String(s == null ? '' : s).replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function _prodEsc(s) { return String(s == null ? '' : s).replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }   // QUICKFIX1: quotes, for value="" and title=""
 function renderProdItems() {
   var el = g('t-prod-items'); if (!el) return;
   db.prodItems = db.prodItems || [];
@@ -68900,7 +68914,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-14-FBONUS3';
+var KMI_BUILD = '2026-12-27-QUICKFIX1';
 
 var _kmiSessionId = (function(){
   try {
