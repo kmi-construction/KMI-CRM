@@ -36243,20 +36243,21 @@ function populateEstimatorDropdown(selectedId) {
     return an.localeCompare(bn);
   };
   // Estimator assignment: show Admin/PM users first (role 'Estimator' was retired with the permissions update)
-  var estimators = db.users.filter(function(u){ return u.role === 'Admin' || u.role === 'Project Manager'; }).sort(byName);
-  var others     = db.users.filter(function(u){ return u.role !== 'Admin' && u.role !== 'Project Manager'; }).sort(byName);
+  var offered    = kmiPickableUsers(selectedId);   // PICKACTIVE1
+  var estimators = offered.filter(function(u){ return u.role === 'Admin' || u.role === 'Project Manager'; }).sort(byName);
+  var others     = offered.filter(function(u){ return u.role !== 'Admin' && u.role !== 'Project Manager'; }).sort(byName);
   var opts = '<option value="">Unassigned</option>';
   if (estimators.length) {
     opts += '<optgroup label="Estimators">';
     estimators.forEach(function(u){
-      opts += '<option value="' + u.id + '"' + (selectedId === u.id ? ' selected' : '') + '>' + u.firstName + ' ' + u.lastName + '</option>';
+      opts += '<option value="' + u.id + '"' + (selectedId === u.id ? ' selected' : '') + '>' + u.firstName + ' ' + u.lastName + kmiInactiveTag(u) + '</option>';
     });
     opts += '</optgroup>';
   }
   if (others.length) {
     opts += '<optgroup label="Other KMI staff">';
     others.forEach(function(u){
-      opts += '<option value="' + u.id + '"' + (selectedId === u.id ? ' selected' : '') + '>' + u.firstName + ' ' + u.lastName + ' (' + u.role + ')</option>';
+      opts += '<option value="' + u.id + '"' + (selectedId === u.id ? ' selected' : '') + '>' + u.firstName + ' ' + u.lastName + ' (' + u.role + ')' + kmiInactiveTag(u) + '</option>';
     });
     opts += '</optgroup>';
   }
@@ -38661,6 +38662,15 @@ function showMyProfile() {
 function kmiUserIsInactive(u) {
   return /^(inactive|disabled|deleted|archived)$/i.test(String((u && u.status) || '').trim());
 }
+// PICKACTIVE1: people offered when picking a project's team or a bid's
+// estimator. Inactive people are left out, except the one already chosen
+// there, so opening and saving never drops or changes that person.
+function kmiPickableUsers(selectedId) {
+  return (db.users || []).filter(function(u){
+    return !kmiUserIsInactive(u) || (selectedId != null && selectedId !== '' && String(u.id) === String(selectedId));
+  });
+}
+function kmiInactiveTag(u) { return kmiUserIsInactive(u) ? ' (inactive)' : ''; }
 // What still carries this person's name, so the Admin can hand it on. Nothing
 // here is changed by the button.
 function _usrStillOn(u) {
@@ -42819,7 +42829,8 @@ function initNewProject() {
         opportunityId: o.id
       };
       // Carry over estimator and customer PM from the opportunity
-      if (o.estimatorId) {
+      // (PICKACTIVE1: not an estimator who is inactive now)
+      if (o.estimatorId && !kmiUserIsInactive(getUser(o.estimatorId))) {
         var usr = getUser(o.estimatorId);
         prefillKmi.push({ userId: o.estimatorId, role: usr ? (usr.role || '') : '' });
       }
@@ -43215,7 +43226,7 @@ function deleteProject(id) {
 
 // ── PROJECT ASSIGNMENTS: KMI TEAM + CUSTOMER CONTACTS ───────────
 function kmiUserOptions(selectedId) {
-  var sorted = db.users.slice().sort(function(a,b){
+  var sorted = kmiPickableUsers(selectedId).sort(function(a,b){
     var an = ((a.firstName||'') + ' ' + (a.lastName||'')).toLowerCase();
     var bn = ((b.firstName||'') + ' ' + (b.lastName||'')).toLowerCase();
     return an.localeCompare(bn);
@@ -43223,7 +43234,7 @@ function kmiUserOptions(selectedId) {
   var opts = '<option value="">Select team member...</option>';
   sorted.forEach(function(u){
     var sel = String(u.id) === String(selectedId) ? ' selected' : '';
-    opts += '<option value="' + u.id + '" data-role="' + escapeAttr(u.role || '') + '"' + sel + '>' + u.firstName + ' ' + u.lastName + ' — ' + (u.role || 'No role') + '</option>';
+    opts += '<option value="' + u.id + '" data-role="' + escapeAttr(u.role || '') + '"' + sel + '>' + u.firstName + ' ' + u.lastName + ' — ' + (u.role || 'No role') + kmiInactiveTag(u) + '</option>';
   });
   if (!db.users.length) opts = '<option value="">No KMI users on file — add users first</option>';
   return opts;
@@ -43591,7 +43602,8 @@ function promptCreateProjectFromOpp(oppId) {
       var custPm  = o.pmId ? db.pms.find(function(pm){ return pm.id === o.pmId; }) : null;
       if (!estUser && !custPm) return '';
       var rows = [];
-      if (estUser) rows.push('<div>✓ <strong>' + estUser.firstName + ' ' + estUser.lastName + '</strong> <span style="color:#888">— KMI team (' + (estUser.role || 'No role') + ')</span></div>');
+      if (estUser && kmiUserIsInactive(estUser)) rows.push('<div style="color:#888">' + estUser.firstName + ' ' + estUser.lastName + ' — estimator, now inactive, not added to the KMI team</div>');
+      else if (estUser) rows.push('<div>✓ <strong>' + estUser.firstName + ' ' + estUser.lastName + '</strong> <span style="color:#888">— KMI team (' + (estUser.role || 'No role') + ')</span></div>');
       if (custPm)  rows.push('<div>✓ <strong>' + custPm.firstName + ' ' + custPm.lastName + '</strong> <span style="color:#888">— Customer contact' + (custPm.title ? ' (' + custPm.title + ')' : '') + '</span></div>');
       return '<div class="sb3" style="margin-bottom:14px;background:#EAF3DE"><h4 style="color:#3B6D11">People carried over from opportunity</h4>' +
         '<div style="font-size:13px;line-height:1.8">' + rows.join('') + '</div>' +
@@ -69143,7 +69155,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-28-USERDEL1';   // USERDEL1: no Delete on the Users page, was 2026-12-28-USERSTATUS1
+var KMI_BUILD = '2026-12-28-PICKACTIVE1';   // PICKACTIVE1: team and estimator lists leave out inactive people, was 2026-12-28-USERDEL1
 
 var _kmiSessionId = (function(){
   try {
