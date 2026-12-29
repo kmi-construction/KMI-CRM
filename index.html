@@ -4666,11 +4666,9 @@ function _kmiScrubUserHashes(list) {
   list.forEach(function(u){ if (u) { delete u.passwordHash; delete u.passwordSalt; } });
   return list;
 }
-function loadDB() {
+function loadDB(p) {   // BSTORE1: shapes the copy it is given; with none, the starter lists
   try {
-    var s = localStorage.getItem(DB_KEY);
-    if (s) {
-      var p = JSON.parse(s);
+    if (p) {
       // Migrate legacy flat laborRates into a single rate set
       var labSets = p.laborRateSets;
       if (!labSets && Array.isArray(p.laborRates) && p.laborRates.length) {
@@ -4730,7 +4728,8 @@ function loadDB() {
   return JSON.parse(JSON.stringify(DB_DEFAULTS));
 }
 
-// Keys excluded from the localStorage blob. Two reasons appear here.
+// Keys excluded from the copy kept in this browser (BSTORE1: in IndexedDB now,
+// see "what this browser keeps"). Two reasons appear here.
 //
 // projectOverview is a read-only projection of a SQL view — caching it is
 // pure waste.
@@ -4787,21 +4786,7 @@ function kmiActWhen(a, now) {
 
 function saveDB() {
   _kmiActStamp();   // PAGEFIX8
-  try {
-    // Shallow copy minus the transient keys. JSON.stringify does the deep work
-    // either way, so the copy itself is cheap.
-    var snap = {};
-    for (var k in db) {
-      if (!Object.prototype.hasOwnProperty.call(db, k)) continue;
-      if (DB_TRANSIENT[k]) continue;
-      snap[k] = db[k];
-    }
-    localStorage.setItem(DB_KEY, JSON.stringify(snap));
-    _kmiSave.copy = true;
-  } catch(e) {
-    console.warn('KMI CRM save error', e);
-    _kmiSave.copy = false;   // PAGEFIX8: the light reports it, see kmiSaveLight()
-  }
+  _kuSoon();   // BSTORE1: unsent work first, then the copy
   kmiSaveLight();
 }
 
@@ -4809,7 +4794,7 @@ function saveDB() {
 // says, from two facts: did the server take the last change, and could this
 // browser keep its own copy. It says Saved only once the server has answered.
 //   server: 'ok' | 'pending' | 'failed' | 'none' (no connection was ever made)
-var _kmiSave = { server: 'ok', copy: true, why: '' };
+var _kmiSave = { server: 'ok', copy: true, kept: true, why: '' };   // BSTORE1: copy = unsent work is stored here, kept = the copy is
 function kmiSaveLight(server, why) {
   if (server) { _kmiSave.server = server; _kmiSave.why = why ? String(why) : ''; }
   var el = g('save-indicator'); if (!el) return;
@@ -4817,11 +4802,11 @@ function kmiSaveLight(server, why) {
   if (st === 'pending') { txt = 'Saving\u2026'; col = '#C8A84B'; }
   else if (st === 'ok') {
     txt = 'Saved'; col = '#639922';
-    if (!copy) tip = 'Saved on the server. This browser has no room left for its own copy, so KMI.Build can\'t open here without a connection.';
+    if (!_kmiSave.kept) tip = 'Saved on the server. This browser isn\'t keeping its own copy, so KMI.Build can\'t open here without a connection.';   // BSTORE1
   } else {
     txt = 'Not saved'; col = '#E24B4A';
     tip = 'The last change has not reached the server. ' +
-      (copy ? 'It is kept in this browser.' : 'This browser has no room to keep it either, so leave this page open.') +
+      (copy ? 'It is kept in this browser and goes up by itself once the server can be reached.' : 'This browser could not keep it either, so leave this page open.') +   // BSTORE1
       ' Click to try again.' + (_kmiSave.why ? '\n\n' + _kmiSave.why : '');
   }
   el.textContent = '\u25cf ' + txt; el.style.color = col; el.title = tip;
@@ -4841,8 +4826,7 @@ function clearAllData() {
   if (!requireFull('admin-sync', 'reset this device')) return;
   if (!confirm('Reset this device?\n\nThis removes the copy of KMI data kept in this browser and loads it again from the server. Nothing is deleted from the server or from anyone else\u2019s device.\n\nA change made here that hasn\u2019t synced yet will be lost. You may need to sign in again.')) return;
   clearTimeout(saveDB._timer);
-  localStorage.removeItem(DB_KEY);
-  window.location.reload();
+  _kuWipe().then(function(){ window.location.reload(); });   // BSTORE1
 }
 
 // One-time correction: the original grout/mortar bag capacities (mortar 28 /
@@ -4860,7 +4844,511 @@ function _normalizeBudgetQtyConversions() {
   return changed;
 }
 
-var db = loadDB();
+// ═══ BSTORE1: what this browser keeps ═════════════════════════════
+// The whole data copy used to go into localStorage on every save. Browsers
+// stop that at about 5 million characters; the data passed it, so the copy
+// was refused each time. Two things are kept now, in two places:
+//
+//   The copy     every table this page can start from, in IndexedDB (database
+//                kmi_local, one record per table, rewritten only when that
+//                table changed). It is only for opening fast and without a
+//                connection: the server's data replaces it on every load.
+//   Unsent work  the rows and settings changed here that the server hasn't
+//                taken, in localStorage, one small entry per open window
+//                (kmi_unsent_<window>). Each row carries the server's version
+//                it was changed from. It is written the moment a page is hidden
+//                or closed, and removed when the server has the change.
+//
+// On the next load the unsent rows are put back, compared with the server's
+// row, and sent only if nobody changed that row in between. If someone did,
+// theirs stays and a notice shows what wasn't saved. A window that is still
+// open keeps its own entry (it holds a lock), so no other window takes it over.
+//
+// Both belong to one signed-in person: signing out, or someone else signing
+// in, removes them.
+// Console: kmiKeepReport()
+var KMI_UNSENT  = 'kmi_unsent_', KMI_NOTSAVED = 'kmi_notsaved';
+var _ku = {
+  id: Date.now().toString(36) + Math.random().toString(36).slice(2, 8),   // this page load
+  owner: '', gen: '',     // whose data db holds; which copy it belongs to
+  ready: false,           // baselines are set, so a change can be told from server data
+  full: false,            // db is complete enough to keep as the copy
+  off: false,             // the copy now belongs to someone else, or was removed
+  hold: false,            // a load is replacing tables: db and baselines don't match right now
+  n: 0,                   // unsent rows and settings
+  json: new Map(),        // row fingerprint -> the row, so a changed row's starting point is known
+  dead: false,            // the browser's storage stopped answering: not asked again on this page
+  sig: {}, pulled: {}, srv: {}, err: {}, tries: {}, back: 0, wait: 0, next: 0,
+  check: false            // unsent work was put back and not compared with the server yet
+};
+var _kuT1 = null, _kuT2 = null, _kuDbP = null;
+try {
+  // Held until this page is gone. How another window knows this one is alive.
+  if (navigator.locks) navigator.locks.request('kmi_win_' + _ku.id, function(){ return new Promise(function(){}); }).catch(function(){});
+} catch (e) {}
+
+// -- IndexedDB -----------------------------------------------------
+function _kuDb() {
+  if (_ku.dead) return Promise.reject(new Error('no answer from the browser\'s storage'));
+  if (_kuDbP) return _kuDbP;
+  _kuDbP = new Promise(function(ok, no){
+    var q = window.indexedDB.open('kmi_local', 1);
+    q.onupgradeneeded = function(){ q.result.createObjectStore('kv'); };
+    q.onblocked = q.onerror = function(){ no(q.error || new Error('blocked')); };
+    q.onsuccess = function(){
+      var d = q.result;
+      d.onversionchange = function(){ d.close(); _kuDbP = null; };
+      d.onclose = function(){ _kuDbP = null; };
+      ok(d);
+    };
+  });
+  _kuDbP.catch(function(){ _kuDbP = null; });
+  return _kuDbP;
+}
+// Runs fn(store, out) in one transaction and resolves to out once it is stored.
+function _kuTx(mode, fn) {
+  var done = false, run = _kuDb().then(function(d){
+    return new Promise(function(ok, no){
+      var tx = d.transaction('kv', mode), out = {};
+      tx.oncomplete = function(){ ok(out); };
+      tx.onabort = tx.onerror = function(){ no(tx.error || new Error('not stored')); };
+      fn(tx.objectStore('kv'), out);
+    });
+  });
+  return Promise.race([run, new Promise(function(_, no){ setTimeout(function(){ if (done) return; _ku.dead = true; no(new Error('no answer from the browser\'s storage')); }, 8000); })])
+    .then(function(o){ done = true; return o; }, function(e){ done = true; _kuDbP = null; throw e; });
+}
+
+// -- the copy --------------------------------------------------------
+var _kuKeyList = null;
+function _kuKeys() {   // only what loadDB() reads back
+  return _kuKeyList || (_kuKeyList = Object.keys(loadDB({})).filter(function(k){ return !DB_TRANSIENT[k]; }));
+}
+function _kuClaim(uid) {
+  _ku.owner = uid; _ku.gen = _ku.id + '.' + Math.random().toString(36).slice(2, 8); _ku.sig = {}; _ku.off = false;
+  return _kuTx('readwrite', function(st){ st.clear(); st.put({ owner: uid, gen: _ku.gen, at: Date.now() }, 'meta'); })
+    .then(function(){ _kmiSave.kept = true; }, _kuCopyFailed);
+}
+function _kuCopyFailed(e) {
+  console.warn('[keep] the copy could not be stored:', (e && e.message) || e);
+  _kmiSave.kept = false; _ku.sig = {};
+  kmiSaveLight();
+}
+function _kuCopy() {
+  clearTimeout(_kuT2); _kuT2 = null;
+  if (!_ku.full || !_ku.owner || _ku.off || _ku.hold) return Promise.resolve(false);
+  var puts = {}, sig = {}, ver = {}, gen = _ku.gen, uid = _ku.owner;
+  _kuKeys().forEach(function(k){
+    var s = JSON.stringify(db[k]);
+    if (s === undefined) return;
+    sig[k] = _cheapHash(s);
+    if (_ku.sig[k] !== sig[k]) puts[k] = s;
+  });
+  SETTINGS_SYNC_KEYS.forEach(function(k){ if (_setVer[k]) ver[k] = _setVer[k]; });
+  return _kuTx('readwrite', function(st, out){
+    var q = st.get('meta');
+    q.onsuccess = function(){
+      // Signed out, or someone else signed in, in another window: not ours any more.
+      if (!q.result || q.result.gen !== gen || q.result.owner !== uid) { out.gone = true; return; }
+      Object.keys(puts).forEach(function(k){ st.put(puts[k], 't:' + k); });
+      st.put({ owner: uid, gen: gen, at: Date.now(), build: KMI_BUILD, setVer: ver }, 'meta');
+    };
+  }).then(function(out){
+    if (out.gone) { if (_ku.gen === gen) _ku.off = true; return false; }
+    if (_ku.gen === gen) _ku.sig = sig;
+    _kmiSave.kept = true;
+    try { localStorage.removeItem(DB_KEY); localStorage.removeItem(KMI_CACHE_OWNER_KEY); } catch (e) {}   // the old copy, stuck at the day it stopped fitting
+    kmiSaveLight();
+    return true;
+  }, function(e){ _kuCopyFailed(e); return false; });
+}
+// Resolves to { data, setVer } for this person, or null.
+async function _kuRead(uid) {
+  var out = null;
+  try {
+    out = await _kuTx('readonly', function(st, o){
+      o.t = {};
+      st.openCursor().onsuccess = function(ev){
+        var c = ev.target.result; if (!c) return;
+        if (c.key === 'meta') o.meta = c.value; else o.t[String(c.key).slice(2)] = c.value;
+        c.continue();
+      };
+    });
+  } catch (e) { console.warn('[keep] could not read the copy:', (e && e.message) || e); }
+  try {
+    if (out && out.meta && out.meta.owner === uid && out.t.projects) {
+      var d = {};
+      Object.keys(out.t).forEach(function(k){ d[k] = JSON.parse(out.t[k]); });
+      _ku.owner = uid; _ku.gen = out.meta.gen; _ku.off = false;
+      return { data: d, setVer: out.meta.setVer || {} };
+    }
+    // First time on this version: the copy the old one left in localStorage.
+    if (localStorage.getItem(KMI_CACHE_OWNER_KEY) === uid) {
+      var old = JSON.parse(localStorage.getItem(DB_KEY) || 'null');
+      if (old && Array.isArray(old.projects) && old.projects.length) { await _kuClaim(uid); return { data: old, setVer: {} }; }
+    }
+  } catch (e) { console.warn('[keep] the copy is damaged, loading from the server instead:', e); }
+  return null;
+}
+// Puts the copy (or nothing) into db and takes it as the starting point that
+// changes are measured from.
+function _kuApply(got) {
+  db = loadDB(got && got.data);
+  _normalizeBudgetQtyConversions();
+  _ku.json.clear(); _ku.pulled = {}; _ku.srv = {}; _ku.err = {}; _ku.tries = {};
+  _rowHash = {}; _tblHash = {}; _setHash = {}; _setVer = {}; _setBase = {};
+  _rowBaselineAll(); _tblBaselineAll();
+  Object.keys((got && got.setVer) || {}).forEach(function(k){
+    var h = _setSnap(k); if (h === null) return;
+    _setHash[k] = h; _setVer[k] = got.setVer[k]; _setBase[k] = _setCopy(db[k]);
+  });
+  _ku.ready = true; _ku.full = !!got;
+}
+
+// -- unsent work -----------------------------------------------------
+function _kuRemember(h, s) { if (!_ku.json.has(h)) _ku.json.set(h, s); return h; }
+function _kuUnsent() {
+  var out = { rows: {}, set: {}, n: 0 };
+  SYNC_TABLES().forEach(function(e){
+    var list = db[e.k], base = _rowHash[e.k];
+    if (!base || !Array.isArray(list) || !list.length || !_tblDirty(e.k)) return;
+    list.forEach(function(o){
+      var row, id, h;
+      try { row = e.m(o); id = (row && row.id != null && row.id !== '') ? String(row.id) : null; h = _rowHash64(JSON.stringify(row)); } catch (x) { return; }
+      if (id === null || base[id] === h) return;
+      var r = { o: o, b: base[id] ? (_ku.json.get(base[id]) || null) : null };
+      if (base[id] === undefined) r.add = 1;
+      if (_ku.tries[e.k + '|' + id]) r.n = _ku.tries[e.k + '|' + id];
+      (out.rows[e.k] = out.rows[e.k] || {})[id] = r; out.n++;
+    });
+  });
+  SETTINGS_SYNC_KEYS.forEach(function(k){
+    if (!_setDirty(k, _setSnap(k))) return;
+    out.set[k] = { v: db[k], ver: _setVer[k] || null, b: _setBase[k] }; out.n++;
+  });
+  return out;
+}
+// Returns true when everything unsent is safely in this browser.
+function _kuJournal() {
+  clearTimeout(_kuT1); _kuT1 = null;
+  if (!_ku.ready || _ku.hold || !_ku.owner) return true;
+  var key = KMI_UNSENT + _ku.id;
+  try {
+    var u = _kuUnsent(); _ku.n = u.n;
+    if (!u.n) localStorage.removeItem(key);
+    else {
+      var me = _currentUser || db.users.find(function(x){ return String(x.id) === _ku.owner; }) || {};
+      u.u = _ku.owner; u.who = ((me.firstName || '') + ' ' + (me.lastName || '')).trim();
+      u.win = _ku.id; u.tab = _kmiSessionId; u.at = Date.now();
+      localStorage.setItem(key, JSON.stringify(u));
+    }
+    _kmiSave.copy = true;
+  } catch (e) {
+    console.warn('[keep] unsent work could not be stored:', e);
+    _kmiSave.copy = false;
+  }
+  if (_ku.json.size > 2000) {   // forget rows that are no longer anyone's starting point
+    var live = {}, n = 0;
+    Object.keys(_rowHash).forEach(function(k){ for (var id in _rowHash[k]) { live[_rowHash[k][id]] = 1; n++; } });
+    if (_ku.json.size > n * 1.3 + 500) _ku.json.forEach(function(_, h){ if (!live[h]) _ku.json.delete(h); });
+  }
+  return _kmiSave.copy;
+}
+function _kuSoon() {
+  if (!_kuT1) _kuT1 = setTimeout(function(){ _kuJournal(); kmiSaveLight(); }, 120);
+  if (!_kuT2) _kuT2 = setTimeout(_kuCopy, 2000);
+}
+function _kuFlush() { if (_kuT1) _kuJournal(); if (_kuT2) _kuCopy(); }
+window.addEventListener('pagehide', _kuFlush);
+document.addEventListener('visibilitychange', function(){ if (document.visibilityState === 'hidden') _kuFlush(); else _kuRetry(); });
+window.addEventListener('online', function(){ _ku.next = 0; _kuRetry(); });
+setInterval(function(){ if (_currentUser && !_syncing) _kuAdopt(); _kuRetry(); }, 30000);   // also picks up what a window closed since then left behind
+// Unsent work, or a page that opened without the server: try again by itself.
+function _kuRetry() {
+  if (!_currentUser || !_ku.ready || !supabaseClient || _syncing || navigator.onLine === false) return;
+  if (_kmiCoreLoaded && !_ku.check && !(_ku.n && _kmiSave.server === 'failed')) { _ku.wait = 0; return; }
+  if (Date.now() < _ku.next) return;
+  _ku.wait = Math.min((_ku.wait || 15000) * 2, 900000); _ku.next = Date.now() + _ku.wait;
+  pushToSupabase();
+}
+
+// Entries other page loads left behind. Resolves to those whose window is gone.
+async function _kuLeft() {
+  var keys = [], out = [];
+  for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (k.indexOf(KMI_UNSENT) === 0 && k !== KMI_UNSENT + _ku.id) keys.push(k); }
+  for (var j = 0; j < keys.length; j++) {
+    var e = null; try { e = JSON.parse(localStorage.getItem(keys[j])); } catch (x) {}
+    if (!e || !e.win) { localStorage.removeItem(keys[j]); continue; }
+    var open;
+    if (navigator.locks) {
+      try { open = await navigator.locks.request('kmi_win_' + e.win, { ifAvailable: true }, function(l){ return !l; }); } catch (x) { open = false; }
+    } else open = e.tab !== _kmiSessionId && Date.now() - e.at < 600000;
+    e.key = keys[j];
+    if (!open) out.push(e);
+  }
+  return out.sort(function(a, b){ return b.at - a.at; });
+}
+async function _kuAdopt() {
+  if (!_ku.ready || _syncing) return;
+  var left = (await _kuLeft()).filter(function(e){ return String(e.u) === _ku.owner; });
+  if (!left.length || _ku.hold || _syncing) return;   // a load is running: next time round
+  left.forEach(function(e){
+    Object.keys(e.rows || {}).forEach(function(k){
+      var t = _bf2Entry(k); if (!t) return;
+      Object.keys(e.rows[k]).forEach(function(id){ try { _kuPutBack(t, id, e.rows[k][id]); } catch (x) { console.warn('[keep] ' + k + ' ' + id + ':', x); } });
+    });
+    Object.keys(e.set || {}).forEach(function(k){
+      if (SETTINGS_SYNC_KEYS.indexOf(k) < 0 || (_setHas(k) && _setDirty(k, _setSnap(k)))) return;
+      var s = e.set[k];
+      // The server checks the version on the way in, and refuses an old one.
+      db[k] = s.v; _setVer[k] = s.ver; _setBase[k] = s.b; _setHash[k] = _setHashOf(k, s.b); _ku.back++;
+    });
+  });
+  // Ours has to hold it before theirs goes.
+  if (!_kuJournal()) {
+    left.forEach(function(e){ localStorage.removeItem(e.key); });
+    if (!_kuJournal()) left.forEach(function(e){ var key = e.key; delete e.key; try { localStorage.setItem(key, JSON.stringify(e)); } catch (x) {} });
+  } else left.forEach(function(e){ localStorage.removeItem(e.key); });
+  if (_ku.n) kmiSaveLight('pending');
+  // The page was open already: what it holds may be older than the server, so
+  // load again. That compares, as at page load.
+  if (_kmiCoreLoaded) { _ku.check = true; pushToSupabase(); }
+}
+function _kuPutBack(t, id, r) {
+  var k = t.k, list = Array.isArray(db[k]) ? db[k] : (db[k] = []), base = _rowHash[k] || (_rowHash[k] = {});
+  var cur = list.find(function(o){ return String(o.id) === id; });
+  var mine = t.m(r.o);
+  if (cur && (base[id] === undefined || base[id] !== _rowHash64(JSON.stringify(t.m(cur))))) {
+    // Two closed windows changed the same row. The newer one is in already.
+    var d = _kuDiff(k, mine, t.m(cur));
+    if (d.length) _kuNotSaved(k, id, r.o, mine, d, 'newer');
+    return;
+  }
+  _ku.pulled[k] = false;
+  if (r.add) delete base[id]; else base[id] = r.b ? _rowHash64(r.b) : '?';
+  if (cur) { Object.keys(cur).forEach(function(key){ if (!(key in r.o)) delete cur[key]; }); Object.assign(cur, r.o); }
+  else list.push(r.o);
+  delete _tblHash[k];
+  _ku.tries[k + '|' + id] = (r.n || 0) + 1; _ku.back++;
+}
+
+// -- is it still safe to send? ---------------------------------------
+// Compares by meaning: the server gives the same time, number or list back
+// written differently, and stamps some columns itself.
+function _kuNorm(v) {
+  if (v === undefined || v === null || v === '') return null;
+  if (typeof v === 'string') {
+    if (/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d/.test(v)) { var t = _dpParse(v); if (t === t) return t; }
+    if (/^-?(0|[1-9]\d{0,14})(\.\d+)?$/.test(v)) return Number(v);
+    return v;
+  }
+  if (typeof v !== 'object') return v;
+  if (Array.isArray(v)) return v.length ? v.map(_kuNorm) : null;
+  var o = {}, any = false;
+  Object.keys(v).sort().forEach(function(k){ var x = _kuNorm(v[k]); if (x !== null) { o[k] = x; any = true; } });
+  return any ? o : null;
+}
+function _kuDiff(k, a, b) {
+  var skip = _VG_SKIP.concat(_vgOn(k) ? _VG[k].skip : []);
+  var cmp = function(v){ v = _kuNorm(v); return typeof v === 'number' ? Math.round(v * 100) / 100 : v; };   // money columns round to cents
+  return Object.keys(Object.assign({}, a, b)).filter(function(f){
+    return skip.indexOf(f) < 0 && JSON.stringify(cmp(a[f])) !== JSON.stringify(cmp(b[f]));
+  });
+}
+// base: the server's row this change started from (JSON), or null if unknown.
+// 'keep' = nobody touched it, send mine. 'same' = nothing of mine is missing
+// there. 'lost' = the server's stays, and f lists my values that aren't in it.
+function _kuJudge(k, base, added, mine, srv) {
+  if (!srv) return added ? { is: 'keep' } : { is: 'lost', f: base ? _kuDiff(k, JSON.parse(base), mine) : _kuDiff(k, {}, mine) };
+  var f = _kuDiff(k, mine, srv);
+  if (!f.length) return { is: 'same' };
+  if (base) {
+    var b = JSON.parse(base);
+    if (!_kuDiff(k, b, srv).length) return { is: 'keep' };
+    var my = _kuDiff(k, b, mine);
+    f = f.filter(function(x){ return my.indexOf(x) >= 0; });
+  }
+  return f.length ? { is: 'lost', f: f } : { is: 'same' };
+}
+// Called by a load for each row changed here. n / srv: the server's row, if it
+// has one. True = keep ours (it stays unsent and goes up next).
+// Work done since this page loaded that table is kept, as before. Work from
+// before that (put back, or typed while the first load was running) is checked.
+function _kuKeep(e, id, p, n, srv) {
+  var k = e.k, tag = k + '|' + id;
+  if (!_ku.pulled[k]) {
+    var h = (_rowHash[k] || {})[id], mine = e.m(p);
+    var v = _kuJudge(k, h ? (_ku.json.get(h) || null) : null, h === undefined, mine, srv || null);
+    if (v.is === 'keep' && _ku.tries[tag] > 3) v = { is: 'lost', f: srv ? _kuDiff(k, mine, srv) : _kuDiff(k, {}, mine), why: 'refused' };
+    if (v.is === 'lost') _kuNotSaved(k, id, p, mine, v.f, v.why || (srv ? 'changed' : 'gone'));
+    if (v.is !== 'keep') { if (_ku.tries[tag]) { delete _ku.tries[tag]; _ku.back--; } return false; }
+    if (srv) {
+      if (n.versionAt) p.versionAt = n.versionAt;   // same content, newer stamp
+      _vgSetBase(k, id, srv);
+    }
+  }
+  if (srv) (_ku.srv[k] = _ku.srv[k] || {})[id] = _rowHash64(JSON.stringify(srv));
+  return true;
+}
+function _kuAfterPull() {
+  _kuJournal();
+  if (_ku.back > 0) {
+    showToast(_ku.back + ' change' + (_ku.back === 1 ? '' : 's') + ' made here earlier had not reached the server. Sending now.', 'info');
+    if (supabaseClient && _syncing) saveDB._requeue = true;
+  }
+  _ku.back = 0;
+  _kuNotice();
+}
+// The core data of this load is in.
+function _kuCore() {
+  if (!_currentUser) return;
+  var uid = String(_currentUser.id);
+  _ku.ready = _ku.full = true; _ku.check = false;
+  if (_ku.owner !== uid) _kuClaim(uid);
+  _kuAfterPull();
+  // The page may have opened on the copy: show the server's tickets, CORs and bids.
+  var pg = document.querySelector('.pg.active'), pid = pg ? pg.id.replace('pg-', '') : '';
+  DP_TABLES().forEach(function(t){ if (_dpOnPage(t, pid)) { try { t.refresh(); } catch (x) { console.warn('[keep] refresh ' + pid + ':', x); } } });
+}
+
+// -- signing in and out ----------------------------------------------
+// At page load, before the app decides whether someone is signed in.
+async function _kuBoot() {
+  if (document.readyState === 'loading') await new Promise(function(ok){ document.addEventListener('DOMContentLoaded', ok, { once: true }); });
+  var mk = _kmiSessMarker();
+  try { _wasFreshDevice = !(await _kuTx('readonly', function(st, o){ st.get('meta').onsuccess = function(ev){ o.m = ev.target.result; }; })).m && !localStorage.getItem(DB_KEY); } catch (e) {}
+  if (!mk || mk.userId == null || _ku.ready) return;
+  if (_kmiAuthReachable && !_kmiAuthSession) return;   // signed out: the data stays closed
+  if (mk.authUid && _kmiAuthSession && _kmiAuthSession.user && _kmiAuthSession.user.id !== mk.authUid) return;
+  var got = await _kuRead(String(mk.userId));
+  if (!got) return;
+  _kuApply(got);
+  await _kuAdopt();
+}
+// Right after a password was accepted. Resolves to the user row to use, or
+// null if they chose not to go on.
+async function _kuSignIn(u) {
+  var uid = String(u.id);
+  if (_ku.ready && _ku.owner === uid) return u;
+  var left = (await _kuLeft()).filter(function(e){ return String(e.u) !== uid; });
+  if (left.length) {
+    var who = left[0].who || 'Someone else', n = left.reduce(function(a, e){ return a + (Number(e.n) || 1); }, 0);
+    if (!confirm(who + ' has ' + n + ' change' + (n === 1 ? '' : 's') + ' on this computer that never reached the server.\n\n' +
+        'Press Cancel to keep ' + (n === 1 ? 'it' : 'them') + ', and have ' + who + ' sign in here first. If you continue, ' + (n === 1 ? 'it is' : 'they are') + ' removed.')) return null;
+    left.forEach(function(e){ localStorage.removeItem(e.key); });
+  }
+  try { if (_kuNotes().some(function(x){ return x.u !== uid; })) localStorage.removeItem(KMI_NOTSAVED); } catch (e) {}
+  var got = await _kuRead(uid);
+  if (!got) await _kuClaim(uid);   // empties whatever the last person left
+  _kuApply(got);
+  try { localStorage.removeItem(KMI_CACHE_OWNER_KEY); if (!got) localStorage.removeItem(DB_KEY); } catch (e) {}
+  var known = db.users.find(function(x){ return String(x.id) === uid; });
+  if (known) Object.assign(known, u); else { db.users.push(u); known = u; }
+  if (_rowHash.users) _rowHash.users[uid] = _rowHash64(JSON.stringify(toSBUser(known)));
+  await _kuAdopt();
+  return known;
+}
+// Last chance for unsent work. False = stay signed in.
+async function _kuMayLeave() {
+  if (!_ku.ready || !_currentUser) return true;
+  _kuJournal();
+  var till = Date.now() + 12000, nap = function(ms){ return new Promise(function(ok){ setTimeout(ok, ms); }); };
+  for (var i = 0; i < 2 && _ku.n && supabaseClient && navigator.onLine !== false; i++) {
+    while (_syncing && Date.now() < till) await nap(100);
+    clearTimeout(saveDB._timer);
+    if (!_syncing) await Promise.race([pushToSupabase(), nap(Math.max(500, till - Date.now()))]);
+    _kuJournal();
+  }
+  if (!_ku.n) return true;
+  return confirm(_ku.n + ' change' + (_ku.n === 1 ? '' : 's') + ' you made here ' + (_ku.n === 1 ? 'has' : 'have') + ' not reached the server.\n\n' +
+    'Press Cancel to stay signed in and keep ' + (_ku.n === 1 ? 'it' : 'them') + '. If you sign out now, ' + (_ku.n === 1 ? 'it is' : 'they are') + ' lost.');
+}
+// Removes everything KMI keeps in this browser for the signed-in person.
+async function _kuWipe() {
+  var uid = _ku.owner || (_currentUser ? String(_currentUser.id) : '');
+  clearTimeout(_kuT1); clearTimeout(_kuT2); _kuT1 = _kuT2 = null;
+  _ku.ready = _ku.full = false; _ku.off = true; _ku.owner = ''; _ku.n = 0;
+  try {
+    var left = await _kuLeft();
+    left.forEach(function(e){ if (String(e.u) === uid) localStorage.removeItem(e.key); });
+    [KMI_UNSENT + _ku.id, KMI_NOTSAVED, DB_KEY, KMI_CACHE_OWNER_KEY, 'kmi_pull_stats'].forEach(function(k){ localStorage.removeItem(k); });
+  } catch (e) {}
+  try { await _kuTx('readwrite', function(st){ st.clear(); }); }
+  catch (e) { try { window.indexedDB.deleteDatabase('kmi_local'); } catch (x) {} }
+}
+
+// -- what wasn't saved -----------------------------------------------
+var _KU_WHY = {
+  changed: 'Someone saved it after you started. Their version is loaded.',
+  gone:    'It is no longer on the server.',
+  newer:   'You changed it again in another window. The newer change was used.',
+  refused: 'The server would not take it.'
+};
+function _kuNotes() { try { return JSON.parse(localStorage.getItem(KMI_NOTSAVED) || '[]') || []; } catch (e) { return []; } }
+function _kuNotSaved(k, id, o, mine, fields, why) {
+  var e = _bf2Entry(k), full = {};
+  fields.forEach(function(f){ if (f !== 'signature_image') full[f] = mine[f]; });
+  var what = String((e && e.lbl) || k).replace(/_/g, ' ').replace(/ies$/, 'y').replace(/s$/, '').replace(/^ap /, 'AP ').replace(/^./, function(c){ return c.toUpperCase(); });
+  var name = _vgOn(k) ? _VG[k].name(o) : what + ': ' + String(o.name || o.number || o.title || o.text || o.description || id).slice(0, 60);
+  var list = _kuNotes();
+  list.push({ u: _ku.owner, k: k, id: id, name: name, why: why, vals: full, at: new Date().toISOString() });
+  try { localStorage.setItem(KMI_NOTSAVED, JSON.stringify(list.slice(-50))); } catch (x) { console.warn('[keep] not saved:', name, full); }
+}
+// Stays until it is dismissed, also over a reload.
+function _kuNotice() {
+  var list = _kuNotes().filter(function(x){ return x.u === _ku.owner; }), was = g('ku-notice');
+  if (was) was.remove();
+  if (!list.length) return;
+  var c = g('toast-container');
+  if (!c) { c = _vgEl('div', 'toast-container'); c.id = 'toast-container'; document.body.appendChild(c); }
+  var el = _vgEl('div', 'toast vg'), body = _vgEl('div', 'toast-msg'), acts = _vgEl('div', 'vg-acts');
+  el.id = 'ku-notice';
+  el.appendChild(_vgEl('div', 'toast-icon', '!')); el.appendChild(body);
+  body.appendChild(_vgEl('div', 'vg-title', list.length === 1 ? 'A change you made earlier wasn\u2019t saved' : list.length + ' changes you made earlier weren\u2019t saved'));
+  list.slice(-4).forEach(function(x){
+    var box = _vgEl('div', 'vg-box');
+    box.appendChild(_vgEl('div', 'vg-row-name', x.name));
+    box.appendChild(_vgEl('div', 'vg-box-h', _KU_WHY[x.why] || ''));
+    var fs = Object.keys(x.vals || {});
+    fs.slice(0, 5).forEach(function(f){
+      var line = _vgEl('div', 'vg-line'), v = x.vals[f];
+      line.appendChild(document.createTextNode(_vgLabelAny(x.k, f) + ' \u2192 '));
+      line.appendChild(_vgEl('b', null, _vgOn(x.k) ? _vgFmt(x.k, f, v) : _vgFmt('cors', f, v)));
+      box.appendChild(line);
+    });
+    if (fs.length > 5) box.appendChild(_vgEl('div', 'vg-line', '+' + (fs.length - 5) + ' more'));
+    body.appendChild(box);
+  });
+  if (list.length > 4) body.appendChild(_vgEl('div', 'vg-sub', 'and ' + (list.length - 4) + ' more'));
+  var b1 = _vgEl('button', 'vg-btn', 'Download a copy'), b2 = _vgEl('button', 'vg-btn ghost', 'Dismiss');
+  b1.type = b2.type = 'button';
+  b1.onclick = function(){
+    var t = list.map(function(x){
+      return x.name + '\r\n' + (_KU_WHY[x.why] || '') + '\r\n' + Object.keys(x.vals || {}).map(function(f){
+        var v = x.vals[f]; return '  ' + _vgLabelAny(x.k, f) + ': ' + (v && typeof v === 'object' ? JSON.stringify(v, null, 2) : (v === null || v === '' ? '(blank)' : v)); }).join('\r\n');
+    }).join('\r\n\r\n');
+    var a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([t], { type: 'text/plain' }));
+    a.download = 'KMI changes not saved.txt'; document.body.appendChild(a); a.click(); a.remove();
+  };
+  b2.onclick = function(){ try { localStorage.removeItem(KMI_NOTSAVED); } catch (e) {} el.remove(); };
+  acts.appendChild(b1); acts.appendChild(b2); body.appendChild(acts); c.appendChild(el);
+}
+function _vgLabelAny(k, f) { return _vgOn(k) ? _vgLabel(k, f) : _vgLabel('cors', f); }
+
+async function kmiKeepReport() {
+  var r = { owner: _ku.owner, copyStored: _kmiSave.kept, copyIsOurs: !_ku.off, unsent: _ku.n, localStorageChars: 0, tables: [] };
+  for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); r.localStorageChars += k.length + localStorage.getItem(k).length; }
+  try {
+    var o = await _kuTx('readonly', function(st, out){ out.t = []; st.openCursor().onsuccess = function(ev){ var c = ev.target.result; if (!c) return; if (typeof c.value === 'string') out.t.push({ table: c.key.slice(2), chars: c.value.length }); c.continue(); }; });
+    r.tables = o.t.sort(function(a, b){ return b.chars - a.chars; });
+    r.copyChars = o.t.reduce(function(a, x){ return a + x.chars; }, 0);
+  } catch (e) { r.error = String((e && e.message) || e); }
+  console.table(r.tables);
+  return r;
+}
+// ═══ end BSTORE1 ══════════════════════════════════════════════════
+
+var db = loadDB();   // BSTORE1: the copy itself is read in _kuBoot() / _kuSignIn()
 _normalizeBudgetQtyConversions();  // correct stale cached settings before first render
 
 // ═══ AUTH & PERMISSIONS ═══════════════════════════════════════════
@@ -5622,14 +6110,17 @@ function kmiAuthErrText(reason, detail) {
 // resize or rotate between visits and we would rather find a stale marker than
 // silently drop a valid one.
 function _kmiSessStore() { return _kmiAuthPersist() ? window.localStorage : window.sessionStorage; }
+function _kmiSessMarker() {   // BSTORE1: split out of loadSession()
+  var s = null;
+  try { s = _kmiSessStore().getItem(SESSION_KEY); } catch(e) {}
+  if (!s) { try { s = window.localStorage.getItem(SESSION_KEY); } catch(e) {} }
+  if (!s) { try { s = window.sessionStorage.getItem(SESSION_KEY); } catch(e) {} }
+  try { return s ? JSON.parse(s) : null; } catch(e) { return null; }
+}
 function loadSession() {
   try {
-    var s = null;
-    try { s = _kmiSessStore().getItem(SESSION_KEY); } catch(e) {}
-    if (!s) { try { s = window.localStorage.getItem(SESSION_KEY); } catch(e) {} }
-    if (!s) { try { s = window.sessionStorage.getItem(SESSION_KEY); } catch(e) {} }
-    if (!s) return null;
-    var obj = JSON.parse(s);
+    var obj = _kmiSessMarker();
+    if (!obj) return null;
     // The Supabase Auth session is the authority now. A local marker on its own
     // is no longer enough — that is what markers left behind by the pre-auth
     // build look like, and honouring them would leave a signed-out user inside
@@ -5775,6 +6266,12 @@ async function loginAttempt() {
     err.textContent = 'This account is inactive. Contact an administrator.';
     return;
   }
+  u = await _kuSignIn(u);   // BSTORE1: their copy in, anyone else's out
+  if (!u) {
+    await kmiAuthSignOut();
+    err.textContent = 'Not signed in. The unsent changes are still on this computer.';
+    return;
+  }
   if (_kmiAuthSession && _kmiAuthSession.user) { u.authUserId = _kmiAuthSession.user.id; }
 
   _currentUser = u;
@@ -5788,7 +6285,6 @@ async function loginAttempt() {
   // earlier session. Open the app on it now and refresh in the background;
   // the refresh merges row by row, so anything edited meanwhile is kept.
   if (kmiCacheIsFor(u) && !u.mustResetPassword) {
-    _rowBaselineAll(); _tblBaselineAll();   // edits are measured against the cache
     if (btn) { btn.disabled = false; btn.textContent = btnTxt || 'Sign in'; }
     enterApp();
     pullFromSupabase();
@@ -5830,6 +6326,8 @@ function enterApp() {
   nav(_kmiTakePageLink() || firstAccessiblePage());   // RENTLINK1
 }
 async function logout() {
+  if (!(await _kuMayLeave())) return;   // BSTORE1: unsent work goes up first, or they decide
+  clearTimeout(saveDB._timer); saveDB._requeue = false;
   // Clear the Supabase Auth session too. Without this the JWT survives logout
   // and the next person at this browser inherits an authenticated client — the
   // exact hole M2's RLS gate is meant to close.
@@ -5851,7 +6349,17 @@ async function logout() {
   _mobileProjectSearch = '';
   _mobileSubmittalSearch = '';
   _mobileSubmittalStatus = '';
+  // BSTORE1: nothing of theirs stays behind, in the browser or on the page.
+  await _kuWipe();
+  _kmiDropAuthToken();
   showLogin();
+  window.location.replace(window.location.origin + window.location.pathname);
+}
+// Supabase keeps its sign-in token when it can't reach the server to end it.
+function _kmiDropAuthToken() {
+  [window.localStorage, window.sessionStorage].forEach(function(st){
+    try { Object.keys(st).forEach(function(k){ if (/^sb-.*-auth-token/.test(k)) st.removeItem(k); }); } catch (e) {}
+  });
 }
 
 async function forgotPassword() {
@@ -6167,6 +6675,8 @@ async function submitRecoveryReset() {
   if (known) { Object.keys(u).forEach(function(k){ known[k] = u[k]; }); u = known; }
   else { db.users.push(u); }
   if (_kmiAuthSession && _kmiAuthSession.user) { u.authUserId = _kmiAuthSession.user.id; }
+  u = await _kuSignIn(u);   // BSTORE1
+  if (!u) { await kmiAuthSignOut(); return toLoginWith('Your password was updated. The unsent changes are still on this computer.'); }
   _currentUser = u;
 
   // Pull BEFORE writing the legacy hash. pullFromSupabase() rewrites db.users
@@ -6274,9 +6784,8 @@ function applyUserPermissions() {
   kmiCredBannerRefresh();   // SPFUI1
 }
 
-// True if this device had no app data in localStorage before this page load.
-// Captured at module-init time — DO NOT compute later (loadDB will populate db).
-var _wasFreshDevice = !localStorage.getItem(DB_KEY);
+// True if this device had no app data before this page load. Set in _kuBoot() (BSTORE1).
+var _wasFreshDevice = true;
 
 async function ensureInitialUsersIfEmpty() {
   // Only seeds the three baked-in admin accounts if the LOCAL list is empty
@@ -6925,6 +7434,7 @@ async function bootSequence() {
   // signed in, so it has to know the answer first. Skipped for ?eq= scans,
   // which are anonymous by design and must not wait on auth.
   if (!eqParam) { await kmiAuthBootstrap(); }
+  await _kuBoot();   // BSTORE1: the copy kept here, if someone is signed in
 
   // Arrived on a password-reset link. Show the set-password form over the
   // login screen. The token stays unspent until they click.
@@ -6987,7 +7497,7 @@ async function bootSequence() {
     if (_currentUser.mustResetPassword) {
       hideLogin(); applyUserPermissions(); nav('dashboard'); showForceResetModal();
     } else {
-      hideLogin(); applyUserPermissions(); nav(_kmiTakePageLink() || 'dashboard');   // RENTLINK1
+      enterApp();   // BSTORE1: same first page as after signing in (a phone opened on 'not available on mobile')
     }
     // Background Supabase connect — don't block the user
     autoConnectSupabase().then(function(){ _eqbFlushPendingScan(); }).catch(function(){ _eqbFlushPendingScan(); });
@@ -39197,10 +39707,9 @@ async function kmiAccessEnded() {
   await kmiAuthSignOut();
   _currentUser = null;
   clearSession();
+  await _kuWipe();   // BSTORE1
   try {
     sessionStorage.setItem(KMI_SIGNIN_NOTE_KEY, 'This account is inactive. Contact an administrator.');
-    localStorage.removeItem(DB_KEY);
-    localStorage.removeItem(KMI_CACHE_OWNER_KEY);
   } catch (e) {}
   window.location.replace(window.location.origin + window.location.pathname);
 }
@@ -69694,7 +70203,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-29-CASHAP1';   // CASHAP1: Cash Flow, New AP wording; before it 2026-12-29-PAGEFIX8. PAGEFIX8: eight road map fixes (save light, phone loading, no-budget profit, receivables, weekly variance, AP history, activity times, active bids), was 2026-12-28-CFILE2
+var KMI_BUILD = '2026-12-29-BSTORE1';   // BSTORE1: the browser's copy moved to IndexedDB, unsent work kept on its own, was 2026-12-29-CASHAP1
 
 var _kmiSessionId = (function(){
   try {
@@ -72046,7 +72555,7 @@ function _rowHash64(s) {
     h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
     h2 = (Math.imul(h2, 33) ^ c) >>> 0;
   }
-  return h1.toString(36) + '.' + h2.toString(36) + ':' + s.length;
+  return _kuRemember(h1.toString(36) + '.' + h2.toString(36) + ':' + s.length, s);   // BSTORE1
 }
 
 // Maps the whole table once. Returns the full payload (shadow), the changed
@@ -72832,6 +73341,14 @@ function kmiVgReport() {
 async function pushToSupabase() {
   if (!supabaseClient) { setSyncStatus('offline', 'Not connected'); kmiSaveLight('none'); return; }   // PAGEFIX8
   if (_syncing) { saveDB._requeue = true; return; }   // RD1: never overlap a pull/push
+  // BSTORE1: nothing goes up from a page that hasn't seen the server's data.
+  // It could be days old. Load first; that also checks the unsent rows.
+  if (_currentUser && (!_kmiCoreLoaded || _ku.check)) {
+    await pullFromSupabase();
+    if (!_kmiCoreLoaded || _ku.check) { kmiSaveLight('failed', 'The server could not be reached.'); return; }
+    if (_syncing) { saveDB._requeue = true; return; }
+    clearTimeout(saveDB._timer); saveDB._requeue = false;
+  }
   _kmiActStamp();   // PAGEFIX8
   _syncing = true;
   setSyncStatus('syncing', 'Syncing\u2026');
@@ -72954,6 +73471,7 @@ async function pushToSupabase() {
     showSBResult('Error: ' + e.message, false);
   }
   _syncing = false;
+  _kuJournal(); kmiSaveLight();   // BSTORE1: what is still unsent
   _kmiRequeuePush();   // RD1
   if (_dpAfterPush) setTimeout(function(){ kmiDeltaPull('push'); }, 2000);   // DP1: pick up server-derived COR links
 }
@@ -73025,7 +73543,7 @@ function _bf2SkipSet() {
 // True when this device's cached data was loaded for this user.
 function kmiCacheIsFor(u) {
   try {
-    return !!u && localStorage.getItem(KMI_CACHE_OWNER_KEY) === String(u.id) &&
+    return !!u && _ku.full && _ku.owner === String(u.id) &&   // BSTORE1
            Array.isArray(db.projects) && db.projects.length > 0;
   } catch (e) { return false; }
 }
@@ -73060,7 +73578,13 @@ function _bf2Merge(cap) {
   var kept = {};
   Object.keys(cap).forEach(function(k){
     var c = cap[k], e = _bf2Entry(k), fresh = db[k];
-    if (!e || !Array.isArray(fresh) || fresh === c.list) return;   // not replaced (load error): leave
+    if (!e || !Array.isArray(fresh)) return;
+    if (fresh === c.list) {   // not replaced (load error): leave, and BSTORE1: what is unsent stays unsent
+      var un = Object.keys(c.dirty); _ku.err[k] = 1;
+      if (un.length) { kept[k] = un; _ku.srv[k] = Object.assign({}, _rowHash[k]); }
+      return;
+    }
+    delete _ku.err[k]; delete _ku.srv[k];   // BSTORE1
     var out = [], seen = {}, keep = [];
     for (var i = 0; i < fresh.length; i++) {
       var n = fresh[i], id = null, row;
@@ -73069,13 +73593,13 @@ function _bf2Merge(cap) {
       seen[id] = true;
       var p = c.byId[id];
       if (!p || p === n) { out.push(n); continue; }
-      if (c.dirty[id]) { out.push(p); keep.push(id); continue; }
+      if (c.dirty[id] && _kuKeep(e, id, p, n, row)) { out.push(p); keep.push(id); continue; }   // BSTORE1
       Object.keys(p).forEach(function(key){ if (!(key in n)) delete p[key]; });
       Object.assign(p, n);
       out.push(p);
     }
     Object.keys(c.dirty).forEach(function(id){
-      if (!seen[id] && c.byId[id]) { out.push(c.byId[id]); keep.push(id); }
+      if (!seen[id] && c.byId[id] && _kuKeep(e, id, c.byId[id])) { out.push(c.byId[id]); keep.push(id); }   // BSTORE1
     });
     db[k] = out;
     if (keep.length) kept[k] = keep;
@@ -73091,7 +73615,11 @@ function _bf2Baseline(keys, kept) {
     try { _rowHash[k] = _rowDiff({ k: k, m: e.m }).hashes; }
     catch (x) { delete _rowHash[k]; }
     var ids = (kept && kept[k]) || [];
-    if (ids.length && _rowHash[k]) ids.forEach(function(id){ delete _rowHash[k][id]; });
+    if (ids.length && _rowHash[k]) ids.forEach(function(id){   // BSTORE1: measured from the server's row from here on
+      var was = _ku.srv[k] && _ku.srv[k][id];
+      if (was) _rowHash[k][id] = was; else delete _rowHash[k][id];
+    });
+    if (!_ku.err[k]) _ku.pulled[k] = true;
     var h = _tblSnapshot(k);
     if (ids.length || h === null) delete _tblHash[k]; else _tblHash[k] = h;
   });
@@ -73294,7 +73822,7 @@ function pullFromSupabase(opts) {
   var p = _bf2PullImpl();
   _bf2InFlight = p;
   // A pull that ends early (load error, no client) still releases waiters.
-  var fin = function(){ _bf2InFlight = null; _bf2Progress = null; _bf2FireCore(); if (!_kmiCoreLoaded) _mobJobsRefresh(); };   // PAGEFIX8
+  var fin = function(){ _bf2InFlight = null; _bf2Progress = null; _bf2FireCore(); if (!_kmiCoreLoaded) { _mobJobsRefresh(); if (_ku.n) kmiSaveLight('failed', 'The server could not be reached.'); } };   // PAGEFIX8, BSTORE1
   p.then(fin, fin);
   return p;
 }
@@ -73489,6 +74017,7 @@ async function _bf2PullImpl() {
     // can still await, but only when those cloud tables are empty.)
     try { await _bf.pwa; } catch (e) {}   // BOOTFAST3: the overview view is not awaited here
     var _bf2Prev = _bf2Capture(_BF2_CORE_KEYS());
+    _ku.hold = true;   // BSTORE1: until the merge below
     if (vens && vens.error)  console.warn('kmi_vendors load error (table missing?):', vens.error.message);
     if (vcons && vcons.error) console.warn('kmi_vendor_contacts load error (table missing?):', vcons.error.message);
 
@@ -73913,14 +74442,13 @@ async function _bf2PullImpl() {
     _bf2Baseline(_BF2_CORE_KEYS(), _bf2KeptCore);
     var _bf2Act = _tblSnapshot('activity');
     if (_bf2Act !== null) _tblHash.activity = _bf2Act;
+    _ku.hold = false;   // BSTORE1
     _bf2VgSnap('tmTickets', _bf2KeptCore); _bf2VgSnap('cors', _bf2KeptCore);   // VG1
     _bf2VgSnap('opportunities', _bf2KeptCore);   // OGUARD1
     saveDB(true);   // PAGEFIX8
     _kmiCoreLoaded = true;   // PAGEFIX8
     if (_kmiPullStats) _kmiPullStats.coreMs = Date.now() - _kmiPullStats.t0;
-    try {
-      if (typeof _currentUser !== 'undefined' && _currentUser) localStorage.setItem(KMI_CACHE_OWNER_KEY, String(_currentUser.id));
-    } catch (e) {}
+    _kuCore();   // BSTORE1
     _bf2FireCore();
     setSyncStatus('syncing', 'Loading remaining data...');
     try { _kmiRerender(); } catch (e) { console.warn('[pull] re-render after core failed', e); }
@@ -73946,6 +74474,7 @@ async function _bf2PullImpl() {
       if (!Array.isArray(db.projectOverview)) db.projectOverview = [];
     });
     await _bf2Background(_bf, _bf2Skip);
+    _kuAfterPull();   // BSTORE1: AP rows
     saveDB(true);   // PAGEFIX8
     if (_kmiPullStats) { _kmiPullStats.totalMs = Date.now() - _kmiPullStats.t0; _bf2StatSave(); }
     setSyncStatus('connected', 'Connected ' + String.fromCharCode(8226) + ' Up to date');
@@ -73955,6 +74484,7 @@ async function _bf2PullImpl() {
     setSyncStatus('error', 'Load failed');
     showSBResult('Error: ' + e.message, false);
   } finally {
+    _ku.hold = false;   // BSTORE1
     _syncing = false;
     _kmiRequeuePush();   // RD1
   }
