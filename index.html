@@ -1979,6 +1979,7 @@ body.kai-open #kai-panel{display:flex}
     </div>
     <button class="btn btn-sm" id="m-sub-clear-filter" style="display:none" onclick="mobClearSubmittalProjectFilter()">Show all</button>
   </div>
+  <div class="tabs" id="m-sub-tabs" style="display:none;margin-bottom:12px"></div><!-- SELECT1 -->
   <div class="ab" style="margin-bottom:10px">
     <input class="si" placeholder="Search submittals..." oninput="filterMobileSubmittals()" id="m-sub-search">
     <select class="fs" onchange="filterMobileSubmittals()" id="m-sub-fstatus">
@@ -2030,6 +2031,16 @@ body.kai-open #kai-panel{display:flex}
     <button class="btn btn-sm" onclick="nav('m-project-detail')">← Back</button>
   </div>
   <div id="m-qc-body"></div>
+</div>
+
+<!-- SELECT1: Mobile approved selections for one job -->
+<div class="pg mob-only" id="pg-m-selections">
+  <div class="ph" style="margin-bottom:10px">
+    <div><h1 id="m-sel-heading" style="font-size:17px">Selections</h1></div>
+    <button class="btn btn-sm" onclick="nav('m-project-detail')">← Back</button>
+  </div>
+  <div class="tabs" id="m-sel-tabs" style="margin-bottom:12px"></div>
+  <div id="m-sel-body"></div>
 </div>
 
 <!-- QC1d: Mobile Quality - one checklist, one item per screen -->
@@ -2598,7 +2609,9 @@ body.kai-open #kai-panel{display:flex}
   <div id="nprj-tab-submittals" style="display:none">
     <!-- Submittals on this project (Round 2B) — populated by
          renderProjectSubmittalsSection() once the project has been saved. -->
+    <div class="tabs" id="nprj-subtabs" style="margin-bottom:14px"></div><!-- SELECT1: Submittals | Selections -->
     <div id="nprj-submittals-section"></div>
+    <div id="nprj-selections-section" style="display:none"></div>
   </div>
 
   <!-- ─── TAB 4: PO'S & SUBS ─────────────────────────────────────── -->
@@ -4240,6 +4253,16 @@ body.kai-open #kai-panel{display:flex}
     <div id="esb-line-items-section"></div>
   </div>
 
+  <!-- SELECT1: approved selections, any saved submittal -->
+  <div class="card" id="esb-selections-card" style="display:none">
+    <div class="ch">
+      <span class="ct">Approved selections <span id="esb-sel-count" style="color:#888;font-weight:400"></span></span>
+      <span style="font-size:11px;color:#888;font-weight:400">What the field installs: material, color and where it goes</span>
+    </div>
+    <div id="esb-sel-msg"></div>
+    <div id="esb-selections-section"></div>
+  </div>
+
   <!-- Response from customer (Round 2C) — stamped / marked-up versions we
        receive back. Visible for any saved submittal regardless of source. -->
   <div class="card" id="esb-response-docs-card" style="display:none">
@@ -5557,6 +5580,11 @@ var PERMISSIONS = {
   'view-submittals': ['full','full','full','read','none','none','none'],
   'edit-submittals': ['full','full','full','none','none','none','none'],
   'delete-submittals': ['full','full','full','none','none','none','none'],
+  // SELECT1: approved selections. The field reads them (submittals stay an
+  // office page); entering them follows edit-submittals, and the database
+  // holds the same rule. Acknowledging isn't a row here, see selCanAck().
+  'view-selections': ['full','full','full','read','read','read','read'],
+  'edit-selections': ['full','full','full','none','none','none','none'],
   // Meeting Minutes (Round 1) — internal weekly office meeting record.
   // Admin / PM / Project Coordinator run and edit the meeting; everyone else
   // (Accounting + field roles) has no access. view and edit share the same
@@ -5659,6 +5687,7 @@ var PAGE_ACTION_MAP = {
   'qc-templates':   'qc-templates',   // QC1a
   'm-quality':      'view-quality',   // QC1d
   'm-qc-checklist': 'view-quality',   // QC1d
+  'm-selections':   'view-selections',   // SELECT1
   'wip':            'view-wip',
   'fin-reports':    'fin-reports',
   'budget':         'view_project_budget',
@@ -7834,6 +7863,7 @@ function nav(page) {
     'm-weekly':           renderMobileWeekly,
     'm-quality':          renderMobileQuality,       // QC1d
     'm-qc-checklist':     renderMobileQcChecklist,   // QC1d
+    'm-selections':       renderMobileSelections,    // SELECT1
     'm-desktop-only':     function(){}
   };
   if (fns[page]) fns[page]();
@@ -9118,7 +9148,7 @@ var _mobileAllowedPages = {
   // Existing pages with mobile-friendly UX (via responsive CSS):
   'tm-tickets': 1, 'new-tm-ticket': 1,
   // Mobile-only pages (also tagged with .mob-only):
-  'm-projects': 1, 'm-project-detail': 1, 'm-submittals': 1, 'm-submittal-detail': 1, 'm-procurement': 1, 'm-weekly': 1, 'm-desktop-only': 1, 'm-quality': 1, 'm-qc-checklist': 1,
+  'm-projects': 1, 'm-project-detail': 1, 'm-submittals': 1, 'm-submittal-detail': 1, 'm-procurement': 1, 'm-weekly': 1, 'm-desktop-only': 1, 'm-quality': 1, 'm-qc-checklist': 1, 'm-selections': 1,
   // Auxiliary pages a user may legitimately reach on mobile:
   'supabase-setup': 1
 };
@@ -9126,7 +9156,7 @@ var _mobileTabForPage = {
   'tm-tickets': 'tm-tickets', 'new-tm-ticket': 'tm-tickets',
   'm-submittals': 'm-submittals',
   'm-submittal-detail': 'm-submittals',
-  'm-projects': 'm-projects', 'm-project-detail': 'm-projects', 'm-procurement': 'm-projects', 'm-weekly': 'm-projects', 'm-quality': 'm-projects', 'm-qc-checklist': 'm-projects'
+  'm-projects': 'm-projects', 'm-project-detail': 'm-projects', 'm-procurement': 'm-projects', 'm-weekly': 'm-projects', 'm-quality': 'm-projects', 'm-qc-checklist': 'm-projects', 'm-selections': 'm-submittals'
 };
 var _mobileSelectedProjectId = null;        // remembers project for detail page
 var _mobileSubmittalProjectFilter = null;   // when set, filters m-submittals list
@@ -9207,6 +9237,7 @@ function mobSetHeaderTitle(page) {
     'm-weekly':         'Daily Production',
     'm-quality':        'Quality',
     'm-qc-checklist':   'Checklist',
+    'm-selections':     'Selections',   // SELECT1
     'm-desktop-only':   'Desktop only',
     'supabase-setup':   'Supabase'
   };
@@ -9474,6 +9505,7 @@ function renderMobileProjectDetail() {
         (hasRead('view-quality') ? '<button class="btn" onclick="mobOpenQualityForProject(' + p.id + ')">✓ Quality</button>' : '') +   // QC1d
       '</div>' +
     '</div>' +
+    '<div id="m-pd-sel"></div>' +   // SELECT1
     '<div class="mob-section-hdr">KMI Team <span class="mob-section-hdr-count">' + kmi.length + '</span></div>' +
     kmiHtml +
     '<div class="mob-section-hdr">Customer contacts <span class="mob-section-hdr-count">' + contacts.length + '</span></div>' +
@@ -9481,6 +9513,7 @@ function renderMobileProjectDetail() {
 
   var body = document.getElementById('m-pd-body');
   if (body) body.innerHTML = html;
+  selMobileCount(p.id);   // SELECT1
 }
 
 function mobOpenSubmittalsForProject(projectId) {
@@ -9616,6 +9649,7 @@ function renderMobileSubmittals() {
   // Update context label + clear-filter button
   var ctxEl = document.getElementById('m-sub-context');
   var clearBtn = document.getElementById('m-sub-clear-filter');
+  selMobTabs('m-sub-tabs', _mobileSubmittalProjectFilter, 'submittals');   // SELECT1
   if (_mobileSubmittalProjectFilter) {
     var p = getProj(_mobileSubmittalProjectFilter) || {};
     if (ctxEl) ctxEl.textContent = (p.number || '') + ' — ' + (p.name || '');
@@ -14068,6 +14102,7 @@ function renderEditSubmittalPage() {
   renderSubmittalResponseDocs();
   // Listed items (no attachment) — for any saved submittal
   renderSubmittalLineItems();
+  renderSubmittalSelections();   // SELECT1
   // Revision context banner (Round 3) — shows parent link and/or
   // "Create revision" prompt depending on the current response.
   renderSubmittalRevisionBanner();
@@ -14557,6 +14592,23 @@ async function saveSubmittal() {
   var prevResponse = existing ? (existing.response || '')      : null;
   var todayStr = (new Date()).toISOString().slice(0,10);
 
+  // SELECT1: selections belong to one job, so their submittal stays on it.
+  if (existing && String(existing.projectId) !== String(projId) && _sel.ok && _sel.rows.some(function(x){ return selOn(x, existing.id); })) {
+    showToast('Not saved. This submittal has approved selections, so it cannot move to another job.', 'error'); return;
+  }
+  // SELECT1: a sample submittal can't turn into an approval without saying
+  // what was picked. Only asked at that moment, so older ones still save.
+  if (response !== prevResponse && !selIsApproved(prevResponse)) {
+    var _selStop = await selApprovalStop(existing, response);
+    if (_selStop) {
+      selMsg('<strong>Can\'t save as approved yet.</strong> ' + _selStop);
+      showToast('Not saved. This approval needs a selection.', 'error');
+      var _selCard = g('esb-selections-card'); if (_selCard) _selCard.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      return;
+    }
+    selMsg('');
+  }
+
   // Status flipped to Open → fill sentDate if blank
   if (status === 'open' && prevStatus !== 'open' && !sentDate) {
     sentDate = todayStr;
@@ -14676,6 +14728,11 @@ async function deleteSubmittal() {
   if (!_editSubmittalId) return;
   if (!requireFull('delete-submittals', 'delete submittals')) return;
   var r = getSubmittal(_editSubmittalId); if (!r) return;
+  // SELECT1: the database keeps a submittal that selections rest on.
+  if (_sel.ok && _sel.rows.some(function(x){ return selOn(x, r.id) || String(x.superseded_on_submittal_id) === String(r.id) || String(x.material_submittal_id) === String(r.id); })) {
+    alert('This submittal has approved selections on it, so it stays on record.\n\nTo delete it, remove its selections first. Any that the field has acknowledged can\'t be removed.');
+    return;
+  }
   if (!confirm('Delete submittal "' + (r.itemName || '') + '"?\n\nThis only removes the tracking record. Any product documents in the Library are unaffected.')) return;
 
   db.submittals = (db.submittals || []).filter(function(x){ return String(x.id) !== String(_editSubmittalId); });
@@ -15481,6 +15538,7 @@ async function _persistSubmittalLineItems(r) {
     }
   }
   renderSubmittalLineItems();
+  if (_sel.ok) selPaintCard();   // SELECT1: a sample in the list turns the selection on
 }
 
 async function addSubmittalLineItem() {
@@ -15593,6 +15651,538 @@ async function rmSubmittalLineItem(itemId) {
 // One submittal may accumulate multiple response docs over its life
 // (initial reject → revise & resubmit → final approval), so this is an
 // array, not a single file.
+
+// ═══════════════════════════════════════════════════════════════════════
+// SELECT1: Approved selections. What the field installs: material, color and
+// where it goes, entered on an approved submittal. Three screens: a card on
+// the submittal (with the approval check), a Selections sub tab inside the
+// project's Submittals tab, and a phone page beside the job's submittals
+// where the superintendent and foreman acknowledge.
+//
+// A line counts ("in effect") only while a submittal behind it is Approved or
+// Approved as Noted, and until another approved submittal supersedes it. That
+// is worked out from the submittals, never stored, so the two can't disagree.
+// kmi_sel_in_effect() in the database holds the same rule.
+//
+// Loaded from the server per job when a screen opens. Not part of db, the
+// browser copy or the wholesale push. All writes are to single rows.
+// ═══════════════════════════════════════════════════════════════════════
+var _sel = { pid: null, ok: false, err: '', rows: [], acks: [], subs: {}, cat: '', showSup: true,
+             form: null, reasonOn: null, busy: false, seq: 0, tab: 'submittals', tabPid: null };
+var SEL_CATEGORIES = ['Mortar', 'Joint Sealant', 'Face Brick', 'CMU', 'Cast Stone', 'Stone', 'Precast', 'Weep Vents', 'Flashing'];
+var SEL_CSI = { '04 05': 'Mortar', '07 92': 'Joint Sealant', '04 21': 'Face Brick', '04 26': 'Face Brick', '04 22': 'CMU',
+                '04 72': 'Cast Stone', '04 42': 'Stone', '04 43': 'Stone', '03 45': 'Precast', '07 65': 'Flashing' };
+
+function selCanEdit() { return hasFull('edit-selections'); }
+function selIsApproved(resp) { return resp === 'approved' || resp === 'approved-as-noted'; }
+function selSub(id) { return id == null ? null : (_sel.subs[String(id)] || null); }
+function selSubOk(id) { var b = selSub(id); return !!b && selIsApproved(b.response); }
+function selSubNo(b) { return b ? (b.kmi_submittal_no || b.item_name || ('#' + b.id)) : ''; }
+
+function _selClean(x) {   // rows written before the status split
+  x.response = _normalizeLegacySubmittalStatus(x.status, x.response).response;
+  return x;
+}
+
+// Loads one job. Resolves false (with _sel.err set) when it couldn't.
+async function selLoad(pid) {
+  var mine = ++_sel.seq;
+  if (String(_sel.pid) !== String(pid)) { _sel.pid = pid; _sel.ok = false; _sel.rows = []; _sel.acks = []; _sel.subs = {}; _sel.cat = ''; }
+  try {
+    if (!supabaseClient) throw new Error('No connection to the server.');
+    var res = await Promise.all([
+      supabaseClient.from('kmi_selections').select('*').eq('project_id', Number(pid)).order('id'),
+      supabaseClient.from('kmi_submittals').select('*').eq('project_id', Number(pid)).order('id')
+    ]);
+    if (res[0].error) throw new Error(res[0].error.message);
+    if (res[1].error) throw new Error(res[1].error.message);
+    var rows = res[0].data || [], acks = [];
+    if (rows.length) {
+      var a = await supabaseClient.from('kmi_selection_acks').select('*').in('selection_id', rows.map(function(x){ return x.id; }));
+      if (a.error) throw new Error(a.error.message);
+      acks = a.data || [];
+    }
+    if (mine !== _sel.seq) return false;   // a newer load took over
+    var subs = {}; (res[1].data || []).forEach(function(x){ subs[String(x.id)] = _selClean(x); });
+    _sel.rows = rows; _sel.acks = acks; _sel.subs = subs; _sel.ok = true; _sel.err = '';
+    return true;
+  } catch (e) {
+    if (mine === _sel.seq) { _sel.ok = false; _sel.err = String((e && e.message) || e); console.warn('[selections] load', e); }
+    return false;
+  }
+}
+
+// ── The rules ─────────────────────────────────────────────────────────
+function selSuperseded(x) { return !!x.superseded_at && selSubOk(x.superseded_on_submittal_id); }
+function selKept(x) { return Array.isArray(x.carried_submittal_ids) ? x.carried_submittal_ids : []; }
+function selLive(x) {
+  return !selSuperseded(x) && (selSubOk(x.submittal_id) || selKept(x).some(selSubOk));
+}
+function selSource(x) {   // the newest approved submittal behind the line
+  var k = selKept(x).filter(selSubOk);
+  return selSub(k.length ? k[k.length - 1] : x.submittal_id);
+}
+function selOn(x, subId) { return String(x.submittal_id) === String(subId) || selKept(x).some(function(i){ return String(i) === String(subId); }); }
+function selAncestors(sub) {
+  var out = [], seen = {}, b = sub ? selSub(sub.prev_submittal_id) : null;
+  while (b && !seen[b.id]) { seen[b.id] = 1; out.push(b.id); b = selSub(b.prev_submittal_id); }
+  return out;
+}
+function _selHasSample(sub) {
+  var li = sub.line_items;
+  // The submittal that is open for editing: its listed items are newer here.
+  if (String(sub.id) === String(_editSubmittalId)) { var loc = getSubmittal(sub.id); if (loc) li = loc.lineItems; }
+  return (Array.isArray(li) ? li : []).some(function(i){ return i && (i.format === 'Sample' || i.format === 'Color Sample'); });
+}
+// Automatic answer: a Sample or Color Sample is listed here, or on the
+// submittal this one revises (a revision starts with an empty list).
+function selAuto(sub) {
+  if (_selHasSample(sub)) return true;
+  return selAncestors(sub).some(function(id){
+    var b = selSub(id);
+    if (b.selection_required === false) return false;
+    return b.selection_required === true || _selHasSample(b) || _sel.rows.some(function(x){ return selOn(x, id); });
+  });
+}
+function selRequired(sub) { return sub.selection_required == null ? selAuto(sub) : !!sub.selection_required; }
+function selLinesOf(sub) {   // what this submittal puts in place
+  return _sel.rows.filter(function(x){ return selOn(x, sub.id) && !x.superseded_at; });
+}
+function selEarlier(sub) {   // lines from the submittals it revises, still open to a choice here
+  var anc = selAncestors(sub);
+  return _sel.rows.filter(function(x){
+    if (String(x.submittal_id) === String(sub.id)) return false;
+    if (x.superseded_at && String(x.superseded_on_submittal_id) !== String(sub.id)) return false;
+    return anc.some(function(id){ return selOn(x, id); });
+  });
+}
+function selChoice(x, sub) {
+  if (x.superseded_at && String(x.superseded_on_submittal_id) === String(sub.id)) return 'sup';
+  return selKept(x).some(function(i){ return String(i) === String(sub.id); }) ? 'keep' : '';
+}
+function selReplacement(x) { return _sel.rows.filter(function(n){ return String(n.replaces_id) === String(x.id); }); }
+function selAcksOf(x) { return _sel.acks.filter(function(a){ return String(a.selection_id) === String(x.id); }); }
+// Approved submittals that need a selection and have neither one nor a reason.
+function selMissing() {
+  return Object.keys(_sel.subs).map(function(k){ return _sel.subs[k]; }).filter(function(b){
+    if (!selIsApproved(b.response) || !selRequired(b) || (b.no_selection_reason || '').trim()) return false;
+    if (_sel.rows.some(function(x){ return selOn(x, b.id); })) return false;
+    // A later revision that is approved answers for it.
+    return !Object.keys(_sel.subs).some(function(k){ var c = _sel.subs[k]; return selIsApproved(c.response) && selAncestors(c).indexOf(b.id) !== -1; });
+  });
+}
+
+// ── Who acknowledges ──────────────────────────────────────────────────
+function _selFieldRole(a) {
+  var u = getUser(a.userId) || {};
+  return /superintendent|foreman/i.test(a.role || '') || (!a.role && /superintendent|foreman/i.test(u.role || ''));
+}
+function selCrew(p) {
+  var seen = {};
+  return ((p && Array.isArray(p.kmiAssignments)) ? p.kmiAssignments : []).filter(function(a){
+    if (!a || !a.userId || seen[a.userId] || !_selFieldRole(a)) return false;
+    var u = getUser(a.userId); if (!u || u.status === 'inactive') return false;
+    return (seen[a.userId] = true);
+  }).map(function(a){ return a.userId; });
+}
+function selCanAck(p) {
+  if (!_currentUser) return false;
+  return /^(superintendent|foreman)$/i.test(String(normalizeRole(_currentUser.role) || '')) ||
+    ((p && Array.isArray(p.kmiAssignments)) ? p.kmiAssignments : []).some(function(a){
+      return a && String(a.userId) === String(_currentUser.id) && /superintendent|foreman/i.test(a.role || ''); });
+}
+function selMine(x) { return selAcksOf(x).filter(function(a){ return _currentUser && String(a.user_id) === String(_currentUser.id); })[0] || null; }
+function _selUser(id) {
+  var u = getUser(id) || getUser(Number(id)) || {};
+  return ((u.firstName || '') + ' ' + (u.lastName || '')).trim() || u.email || 'Someone';
+}
+function _selWhen(ts, time) {
+  var d = new Date(ts); if (isNaN(d.getTime())) return '';
+  return d.toLocaleString('en-US', time ? { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' } : { month: 'numeric', day: 'numeric' });
+}
+async function selAck(id, btn) {
+  if (_sel.busy) return; _sel.busy = true;
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving\u2026'; }
+  try {
+    var r = await supabaseClient.from('kmi_selection_acks').upsert(
+      { selection_id: id, user_id: Number(_currentUser.id) }, { onConflict: 'selection_id,user_id', ignoreDuplicates: true });
+    if (r.error) throw new Error(/row-level security/i.test(r.error.message) ? 'this selection has just changed. Look at the list again.' : r.error.message);
+    showToast('Acknowledged', 'success');
+  } catch (e) { showToast('Not acknowledged: ' + (e.message || e), 'error'); }
+  _sel.busy = false;
+  await selLoad(_sel.pid);
+  selRepaint();
+}
+function selRepaint() {
+  if (selTabOpen() && !_isMobile) selPaintProject();
+  var pg = document.querySelector('.pg.active');
+  if (pg && pg.id === 'pg-m-selections') selPaintMobile();
+  if (pg && pg.id === 'pg-edit-submittal') selPaintCard();
+}
+
+// ── Small pieces of markup ────────────────────────────────────────────
+function selSwatch(x, px) {
+  var c = /^#[0-9a-f]{6}$/i.test(x.swatch || '') ? x.swatch : '';
+  return '<span title="' + (c ? 'Screen color is approximate' : 'No screen color set') + '" style="flex:none;display:inline-block;width:' + px + 'px;height:' + px + 'px;border-radius:' + (px > 30 ? 8 : 4) +
+    'px;border:1px solid #C9CBD3;background:' + (c || 'repeating-linear-gradient(45deg,#fff,#fff 4px,#ECEDF1 4px,#ECEDF1 8px)') + '"></span>';
+}
+function selMaker(x) { return subEsc([x.manufacturer, x.product].filter(Boolean).join(' \u00b7 ')); }
+function selSrcHtml(x) {
+  var b = selSource(x); if (!b) return '\u2014';
+  var t = subEsc(selSubNo(b));
+  return (hasFull('edit-submittals') ? '<a href="javascript:void(0)" onclick="subEditForProject(' + b.id + ',' + b.project_id + ')" style="color:var(--kmi);font-weight:600">' + t + '</a>' : t) +
+    '<div style="font-size:11px;color:#777">' + (selIsApproved(b.response) ? subEsc(subResponseMeta(b.response).label) + (b.response_date ? ' ' + ocoFmtDate(b.response_date) : '') : 'Not approved yet') + '</div>';
+}
+function selAckHtml(x, crew) {
+  var acks = selAcksOf(x), have = {};
+  var out = acks.map(function(a){ have[a.user_id] = 1; return '<div style="color:#1F4D2A">\u2713 ' + subEsc(_selUser(a.user_id)) + ' ' + _selWhen(a.acked_at) + '</div>'; });
+  if (selLive(x)) {
+    crew.filter(function(id){ return !have[id]; }).forEach(function(id){ out.push('<div style="color:#8A5300">Waiting on ' + subEsc(_selUser(id)) + '</div>'); });
+    if (!crew.length && !acks.length) out.push('<div style="color:#999">No superintendent or foreman on this job</div>');
+  }
+  return out.join('') || '<span style="color:#999">\u2014</span>';
+}
+
+// ═══ 1. The card on the submittal ═════════════════════════════════════
+function _selBlankForm() {
+  return { id: null, stamp: null, category: '', other: '', manufacturer: '', product: '', color: '', applies_to: '', conditions: '', swatch: '', replaces_id: '', material_submittal_id: null, note: '' };
+}
+async function renderSubmittalSelections() {
+  var card = g('esb-selections-card'); if (!card) return;
+  var r = _editSubmittalId ? getSubmittal(_editSubmittalId) : null;
+  if (!r || !hasRead('view-selections')) { card.style.display = 'none'; return; }
+  if (_sel.cardFor !== String(r.id)) { _sel.cardFor = String(r.id); _sel.form = null; _sel.reasonOn = null; selMsg(''); }
+  card.style.display = '';
+  if (_sel.ok && String(_sel.pid) === String(r.projectId) && selSub(r.id)) selPaintCard();
+  else g('esb-selections-section').innerHTML = '<div style="color:#888;font-size:13px">Loading selections\u2026</div>';
+  _sel.loading = selLoad(r.projectId);
+  await _sel.loading;
+  if (_sel.cardFor === String(_editSubmittalId)) selPaintCard();
+}
+function selMsg(html) {
+  var el = g('esb-sel-msg'); if (!el) return;
+  el.innerHTML = html ? '<div style="background:#FBEAEA;border:1px solid #D9A3A3;color:#7A1F1F;border-radius:8px;padding:11px 14px;font-size:13px;margin-bottom:14px">' + html + '</div>' : '';
+}
+function selPaintCard() {
+  var sec = g('esb-selections-section'), cnt = g('esb-sel-count'); if (!sec) return;
+  var sub = selSub(_editSubmittalId);
+  if (cnt) cnt.textContent = '';
+  if (!_sel.ok || !sub) {
+    sec.innerHTML = '<div style="color:#888;font-size:13px">' + (_sel.err ? 'Selections couldn\'t be loaded. <a href="javascript:void(0)" onclick="renderSubmittalSelections()" style="color:var(--kmi)">Try again</a>' : 'Save the submittal first.') + '</div>';
+    return;
+  }
+  var edit = selCanEdit(), auto = selAuto(sub), req = selRequired(sub), lines = selLinesOf(sub), early = selEarlier(sub);
+  var ok = selIsApproved(sub.response), h = '';
+  h += '<label style="display:flex;gap:10px;align-items:flex-start;background:#F3F4F9;border-radius:8px;padding:10px 12px;text-transform:none;letter-spacing:0;font-weight:400;cursor:pointer">' +
+    '<input type="checkbox" id="sel-req" style="width:18px;height:18px;margin-top:1px"' + (req ? ' checked' : '') + (edit ? '' : ' disabled') + ' onchange="selSetRequired(this.checked)">' +
+    '<span><span style="font-size:13px;font-weight:600;color:var(--kmi)">Selection required</span><br><span style="font-size:12px;color:#5A607A">' +
+    (sub.selection_required == null
+      ? (auto ? 'On automatically: a Sample or Color Sample is listed on this submittal' + (_selHasSample(sub) ? '' : ' or the one it revises') + '. You can turn it off.'
+              : 'Off automatically: no Sample or Color Sample in the listed items. Turn it on to enter what was picked.')
+      : 'Set by hand. ' + (auto === req ? '' : (auto ? 'A sample is listed on this submittal.' : 'No sample is listed on this submittal.'))) +
+    '</span></span></label>';
+  if (!req && !lines.length && !early.length) { sec.innerHTML = h; return; }
+  if (cnt) cnt.textContent = '(' + lines.length + ')';
+
+  if (early.length) {
+    h += '<div style="border:1px solid var(--ac);border-radius:10px;padding:14px 16px;margin-top:14px"><div style="font-size:13px;font-weight:700;color:var(--kmi)">Selections from the earlier submittal</div>' +
+      '<div style="font-size:12px;color:#5A607A;margin:3px 0 10px">Say what happens to each. It takes effect when this one is approved. A superseded line stays on record.</div>';
+    early.forEach(function(x){
+      var c = selChoice(x, sub), b = function(k, t){ var on = c === k; return '<button type="button" class="btn btn-sm" ' + (edit ? '' : 'disabled ') + 'onclick="selDecide(' + x.id + ',\'' + k + '\')" aria-pressed="' + on + '" style="' + (on ? 'background:var(--kmi);color:#fff;border-color:var(--kmi)' : '') + '">' + t + '</button>'; };
+      h += '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;border:1px solid #E2E3E8;border-radius:8px;padding:9px 12px;margin-top:8px"><div style="font-size:13px"><strong>' + subEsc(x.category) + '</strong>' +
+        (x.color ? ' \u2014 ' + subEsc(x.color) : '') + ' <span style="color:#5A607A">\u00b7 ' + subEsc(x.applies_to) + '</span></div><div style="display:flex;gap:6px">' + b('keep', 'Carry forward') + b('sup', 'Supersede') + '</div></div>';
+    });
+    h += '</div>';
+  }
+
+  h += '<div style="overflow-x:auto;margin-top:12px"><table style="width:100%;font-size:13px;min-width:760px"><thead style="background:#fafafa"><tr>' +
+    ['Material', 'Color', 'Manufacturer / product', 'Applies to', 'Conditions', 'Field', ''].map(function(t){ return '<th style="padding:7px 8px;text-align:left">' + t + '</th>'; }).join('') + '</tr></thead><tbody>';
+  if (!lines.length) h += '<tr><td colspan="7" style="padding:14px 8px;color:#888">No selections yet.</td></tr>';
+  var crew = selCrew(getProj(sub.project_id));
+  lines.forEach(function(x){
+    var acked = selAcksOf(x).length, was = x.replaces_id ? _sel.rows.filter(function(o){ return String(o.id) === String(x.replaces_id); })[0] : null;
+    h += '<tr><td style="padding:8px;font-weight:600">' + subEsc(x.category) + (was ? '<div style="font-size:11px;font-weight:400;color:#777">Replaces ' + subEsc(was.color || was.category) + '</div>' : '') + '</td>' +
+      '<td style="padding:8px"><span style="display:flex;gap:8px;align-items:center">' + selSwatch(x, 18) + subEsc(x.color || '\u2014') + '</span></td>' +
+      '<td style="padding:8px">' + (selMaker(x) || '\u2014') + '</td><td style="padding:8px">' + subEsc(x.applies_to) + '</td><td style="padding:8px;color:#5A607A">' + subEsc(x.conditions || '\u2014') + '</td>' +
+      '<td style="padding:8px;font-size:12px">' + (selLive(x) ? selAckHtml(x, crew) : '<span style="color:#777">Once approved</span>') + '</td>' +
+      '<td style="padding:8px;text-align:right;white-space:nowrap">' + (!edit ? '' : acked
+        ? '<button type="button" class="btn btn-sm" title="The field has acknowledged this line, so it stays on record and a new one takes its place" onclick="selReplace(' + x.id + ')">Replace</button> <button type="button" class="btn btn-sm" onclick="selEnd(' + x.id + ')">End use</button>'
+        : '<button type="button" class="btn btn-sm" onclick="selEdit(' + x.id + ')">Edit</button> ' +
+          (String(x.submittal_id) === String(sub.id) ? '<button type="button" class="btn btn-sm" style="color:#A32D2D" onclick="selRemove(' + x.id + ')">Remove</button>' : '')) + '</td></tr>';
+  });
+  h += '</tbody></table></div>';
+  if (edit) h += selFormHtml(sub);
+
+  if (edit) {
+    var on = _sel.reasonOn == null ? !!(sub.no_selection_reason || '').trim() : _sel.reasonOn;
+    h += '<div style="margin-top:14px"><label style="display:flex;gap:10px;align-items:center;text-transform:none;letter-spacing:0;font-size:13px;font-weight:500;color:#1a1a1a;cursor:pointer"><input type="checkbox" id="sel-none" style="width:18px;height:18px"' + (on ? ' checked' : '') +
+      ' onchange="selReasonToggle(this.checked)">No selection made on this approval</label>' +
+      (on ? '<div class="fgr" style="max-width:520px;margin-top:8px"><label for="sel-reason">Reason *</label><input id="sel-reason" value="' + subEsc(sub.no_selection_reason || '') + '" placeholder="e.g. Architect picks at the mockup panel review" onchange="selReasonSave(this.value)"></div>' : '') + '</div>';
+  } else if ((sub.no_selection_reason || '').trim()) h += '<div style="margin-top:12px;font-size:13px">No selection made: ' + subEsc(sub.no_selection_reason) + '</div>';
+  h += '<div style="font-size:12px;color:#5A607A;margin-top:12px">' + (ok ? 'Approved: the superintendent and foreman on this job see these on the phone.' : 'The field sees these once this submittal is saved as Approved or Approved as Noted.') + '</div>';
+  sec.innerHTML = h;
+}
+function selFormHtml(sub) {
+  var F = _sel.form || (_sel.form = _selBlankForm()), H = function(k){ return ' value="' + subEsc(F[k]) + '" oninput="_sel.form.' + k + '=this.value"'; };
+  var other = F.category === '__other';
+  var mats = Object.keys(_sel.subs).map(function(k){ return _sel.subs[k]; }).filter(function(b){ return selIsApproved(b.response) && String(b.id) !== String(sub.id); });
+  var opt = function(v, t){ return '<option value="' + subEsc(v) + '"' + (F.category === v ? ' selected' : '') + '>' + subEsc(t) + '</option>'; };
+  var ended = selEarlier(sub).filter(function(x){ return selChoice(x, sub) === 'sup' && (!selReplacement(x).length || String(F.replaces_id) === String(x.id)); });
+  if (F.replaces_id && !ended.some(function(x){ return String(x.id) === String(F.replaces_id); })) ended = ended.concat(_sel.rows.filter(function(x){ return String(x.id) === String(F.replaces_id); }));
+  return '<div style="margin-top:14px;background:#F7F7F9;border:1px dashed #C9CBD3;border-radius:8px;padding:14px"><div style="font-size:13px;font-weight:700;color:var(--kmi);margin-bottom:10px">' +
+      (F.id ? 'Edit selection' : F.replaces_id ? 'Add its replacement' : 'Add selection') + '</div>' +
+    '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px">' +
+      '<div class="fgr"><label for="sel-cat">Material *</label><select id="sel-cat" onchange="selPickCat(this.value)"><option value="">Pick one</option>' + SEL_CATEGORIES.map(function(c){ return opt(c, c); }).join('') + opt('__other', 'Other (type it)') +
+        (mats.length ? '<optgroup label="Other approved materials on this job">' + mats.map(function(b){ return '<option value="sub:' + b.id + '">' + subEsc((b.item_name || '') + ' \u2014 ' + selSubNo(b)) + '</option>'; }).join('') + '</optgroup>' : '') + '</select>' +
+        (other ? '<input id="sel-other" placeholder="Material" style="margin-top:6px"' + H('other') + '>' : '') + '</div>' +
+      '<div class="fgr"><label for="sel-mfr">Manufacturer</label><input id="sel-mfr"' + H('manufacturer') + '></div>' +
+      '<div class="fgr"><label for="sel-prod">Product</label><input id="sel-prod"' + H('product') + '></div>' +
+      '<div class="fgr"><label for="sel-color">Color name / code</label><input id="sel-color" placeholder="e.g. Buff #312"' + H('color') + '></div>' +
+      '<div class="fgr"><label for="sel-app">Applies to *</label><input id="sel-app" placeholder="e.g. North and east elevations"' + H('applies_to') + '></div>' +
+      '<div class="fgr"><label for="sel-cond">Conditions / architect notes</label><input id="sel-cond" placeholder="Optional"' + H('conditions') + '></div>' +
+      (ended.length && !F.id ? '<div class="fgr"><label for="sel-rep">Takes the place of</label><select id="sel-rep" onchange="_sel.form.replaces_id=this.value"><option value="">Nothing, it is new</option>' + ended.map(function(x){ return '<option value="' + x.id + '"' + (String(F.replaces_id) === String(x.id) ? ' selected' : '') + '>' + subEsc(x.category + (x.color ? ' \u2014 ' + x.color : '')) + '</option>'; }).join('') + '</select></div>' : '') +
+      '<div class="fgr"><label>Screen color</label><div style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="sel-sw-on" aria-label="Show a screen color"' + (F.swatch ? ' checked' : '') + ' style="width:18px;height:18px" onchange="_sel.form.swatch=this.checked?(g(\'sel-sw\').value):\'\'">' +
+        '<input type="color" id="sel-sw" aria-label="Screen color" value="' + (F.swatch || '#c8c2b4') + '" style="width:54px;height:32px;padding:2px" oninput="_sel.form.swatch=this.value;g(\'sel-sw-on\').checked=true"><span style="font-size:11px;color:#777">Optional, a rough match</span></div></div>' +
+    '</div>' + (F.note ? '<div style="margin-top:8px;font-size:12px;color:#5A607A">' + subEsc(F.note) + '</div>' : '') +
+    '<div style="margin-top:12px;display:flex;justify-content:flex-end;gap:8px">' + (F.id || F.replaces_id ? '<button type="button" class="btn" onclick="_sel.form=null;selPaintCard()">Cancel</button>' : '') +
+      '<button type="button" class="btn btn-p" id="sel-add" onclick="selSaveLine()">' + (F.id ? 'Save changes' : '+ Add line') + '</button></div></div>';
+}
+function selPickCat(v) {
+  var F = _sel.form, m = /^sub:(\d+)$/.exec(v);
+  F.note = ''; F.material_submittal_id = null;
+  if (!m) { F.category = v; selPaintCard(); return; }
+  var b = selSub(m[1]), pid = (Array.isArray(b.product_ids) && b.product_ids[0]) || b.product_id, p = pid ? getProduct(pid) : null, mf = p ? getManufacturer(p.manufacturerId) : null;
+  var cat = SEL_CSI[String(b.csi_section || '').slice(0, 5)];
+  F.category = cat || '__other'; F.other = cat ? '' : (b.item_name || '');
+  F.manufacturer = (mf && mf.name) || ''; F.product = (p && p.name) || ''; F.material_submittal_id = b.id;
+  F.note = 'From approved submittal ' + selSubNo(b) + '. ' + (p ? 'Add the color and where it goes.' : 'Fill in the maker, the color and where it goes.');
+  selPaintCard();
+}
+
+// ── Writes from the card ──────────────────────────────────────────────
+// One at a time; each ends with a fresh load so the card shows the server.
+function _selWrite(fn) { return (_sel.pending = _selWriteNow(fn)); }
+async function _selWriteNow(fn) {
+  if (_sel.busy) return false;
+  if (!requireFull('edit-selections', 'change selections')) return false;
+  _sel.busy = true; var ok = false;
+  try {
+    var r = await fn();
+    if (r && r.error) throw new Error(r.error.message);
+    if (r && Array.isArray(r.data) && !r.data.length) throw new Error('someone else changed it since you opened it. The latest version is loaded now.');
+    ok = true;
+  } catch (e) { showToast('Not saved: ' + (e.message || e), 'error'); }
+  _sel.busy = false;
+  await selLoad(_sel.pid);
+  selPaintCard();
+  return ok;
+}
+function _selRow(id) { return _sel.rows.filter(function(x){ return String(x.id) === String(id); })[0]; }
+function _selUpdate(x, patch) { return supabaseClient.from('kmi_selections').update(patch).eq('id', x.id).eq('updated_at', x.updated_at).select('id'); }
+async function selSaveLine() {
+  var F = _sel.form, sub = selSub(_editSubmittalId); if (!F || !sub) return;
+  var cat = (F.category === '__other' ? F.other : F.category).trim();
+  if (!cat) { showToast('Pick the material.', 'error'); return; }
+  if (!F.applies_to.trim()) { showToast('Say where it goes, in Applies to.', 'error'); var a = g('sel-app'); if (a) a.focus(); return; }
+  var d = { category: cat, manufacturer: F.manufacturer.trim(), product: F.product.trim(), color: F.color.trim(), applies_to: F.applies_to.trim(), conditions: F.conditions.trim(), swatch: F.swatch || null, material_submittal_id: F.material_submittal_id };
+  var ok = await _selWrite(function(){
+    if (F.id) return _selUpdate({ id: F.id, updated_at: F.stamp }, d);
+    return supabaseClient.from('kmi_selections').insert(Object.assign({ project_id: Number(sub.project_id), submittal_id: sub.id, replaces_id: F.replaces_id ? Number(F.replaces_id) : null }, d)).select('id');
+  });
+  if (ok) { _sel.form = null; selMsg(''); selPaintCard(); showToast(F.id ? 'Selection saved' : 'Selection added', 'success'); }
+}
+function _selFill(x) {
+  var known = SEL_CATEGORIES.indexOf(x.category) !== -1;
+  return Object.assign(_selBlankForm(), { category: known ? x.category : '__other', other: known ? '' : x.category, manufacturer: x.manufacturer, product: x.product, color: x.color, applies_to: x.applies_to, conditions: x.conditions, swatch: x.swatch || '', material_submittal_id: x.material_submittal_id });
+}
+function selEdit(id) { var x = _selRow(id); if (!x) return; _sel.form = Object.assign(_selFill(x), { id: x.id, stamp: x.updated_at }); selPaintCard(); }
+function selReplace(id) {
+  var x = _selRow(id); if (!x) return;
+  _sel.form = Object.assign(_selFill(x), { replaces_id: String(x.id), color: '', swatch: '', note: 'The current line stays in use until you add this one.' });
+  selPaintCard();
+  var c = g('sel-color'); if (c) c.focus();
+}
+function selRemove(id) {
+  var x = _selRow(id); if (!x || !confirm('Remove "' + x.category + (x.color ? ' \u2014 ' + x.color : '') + '"? Nobody in the field has acknowledged it.')) return;
+  _selWrite(function(){ return supabaseClient.from('kmi_selections').delete().eq('id', id).select('id'); });
+}
+function selEnd(id) {
+  var x = _selRow(id); if (!x || !confirm('End use of "' + x.category + (x.color ? ' \u2014 ' + x.color : '') + '" with nothing in its place? It stays on record as superseded.')) return;
+  _selWrite(function(){ return _selUpdate(x, { superseded_at: new Date().toISOString(), superseded_on_submittal_id: _editSubmittalId }); });
+}
+function selDecide(id, k) {
+  var x = _selRow(id), sid = Number(_editSubmittalId); if (!x || selChoice(x, selSub(sid)) === k) return;
+  if (k === 'keep' && selReplacement(x).some(function(n){ return selOn(n, sid); })) { showToast('Remove its replacement first.', 'error'); return; }
+  var kept = selKept(x).filter(function(i){ return Number(i) !== sid; });
+  _selWrite(function(){ return _selUpdate(x, k === 'keep'
+    ? { carried_submittal_ids: kept.concat([sid]), superseded_at: null }
+    : { carried_submittal_ids: kept, superseded_at: new Date().toISOString(), superseded_on_submittal_id: sid }); }).then(function(ok){ if (ok) selMsg(''); });
+}
+function _selFlag(patch) { return _selWrite(function(){ return supabaseClient.from('kmi_submittals').update(patch).eq('id', _editSubmittalId).select('id'); }); }
+function selSetRequired(on) { var sub = selSub(_editSubmittalId); if (!sub) return; selMsg(''); _selFlag({ selection_required: on === selAuto(sub) ? null : on }); }
+function selReasonToggle(on) {
+  _sel.reasonOn = on; selMsg('');
+  var sub = selSub(_editSubmittalId);
+  if (!on && sub && sub.no_selection_reason) { _selFlag({ no_selection_reason: null }); return; }
+  selPaintCard(); var i = g('sel-reason'); if (i) i.focus();
+}
+function selReasonSave(v) { _selFlag({ no_selection_reason: String(v || '').trim() || null }).then(function(ok){ if (ok) selMsg(''); }); }
+
+// ── The approval check ────────────────────────────────────────────────
+// Asked by saveSubmittal when the response turns into an approval. Returns
+// what is missing, or ''. If selections can't be read (no connection) the
+// save goes ahead, and the Selections tab lists the submittal as missing one.
+async function selApprovalStop(sub, response) {
+  if (!sub || !selIsApproved(response) || !hasFull('edit-selections')) return '';
+  try { await _sel.loading; await _sel.pending; } catch (e) {}   // let the card finish first
+  // A reason still in the box counts: Save was clicked straight from it.
+  var box = g('sel-reason'), b = selSub(sub.id);
+  if (box && b && box.value.trim() !== (b.no_selection_reason || '').trim()) await _selFlag({ no_selection_reason: box.value.trim() || null });
+  if (!_sel.ok || String(_sel.pid) !== String(sub.projectId)) return '';
+  b = selSub(sub.id); if (!b || !selRequired(b)) return '';
+  if (selEarlier(b).some(function(x){ return !selChoice(x, b); })) return 'Choose Carry forward or Supersede for each selection from the earlier submittal.';
+  if (!selLinesOf(b).length && !(b.no_selection_reason || '').trim()) return 'Add at least one approved selection, or check "No selection made on this approval" and give the reason.';
+  return '';
+}
+
+// ═══ 2. The Selections sub tab, inside the project's Submittals tab ═══
+// Field roles don't have submittals on the computer, so for them the
+// Submittals tab holds only Selections.
+function selTabOpen() { return _npActiveTab === 'submittals' && _sel.tab === 'selections'; }
+// Called by npSwTab. Submittals opens first; coming back from a submittal, or
+// saving the project, keeps the sub tab that was open.
+function selSubTabs(tab, clicked) {
+  if (tab !== 'submittals') { _sel.tab = 'submittals'; return; }
+  if (clicked || String(_sel.tabPid) !== String(_editProjectId)) _sel.tab = 'submittals';
+  _sel.tabPid = _editProjectId;
+  selSwSub(_sel.tab);
+}
+function selSwSub(t) {
+  var subs = hasRead('view-submittals'), sels = hasRead('view-selections');
+  _sel.tab = (t === 'selections' && sels) || !subs ? 'selections' : 'submittals';
+  var bar = g('nprj-subtabs'); if (!bar) return;
+  bar.innerHTML = (subs ? '<div class="tab' + (_sel.tab === 'submittals' ? ' active' : '') + '" onclick="selSwSub(\'submittals\')">Submittals</div>' : '') +
+    (sels ? '<div class="tab' + (_sel.tab === 'selections' ? ' active' : '') + '" onclick="selSwSub(\'selections\')">Selections <span id="nprj-sel-n"></span></div>' : '');
+  g('nprj-submittals-section').style.display = _sel.tab === 'submittals' ? '' : 'none';
+  g('nprj-selections-section').style.display = _sel.tab === 'selections' ? '' : 'none';
+  if (!sels) return;
+  if (_sel.tab === 'selections') { renderProjectSelections(); return; }
+  var pid = _editProjectId;
+  if (pid) selLoad(pid).then(function(){ if (String(_editProjectId) === String(pid)) selTabCount(); });
+}
+// Opens a job straight on its selections.
+function selOpenProject(pid) { editProject(pid, 'submittals'); if (_npActiveTab === 'submittals') selSwSub('selections'); }
+// What waits for this person, on the sub tab: to acknowledge, or to enter.
+function selTabCount() {
+  var el = g('nprj-sel-n'); if (!el || !_sel.ok || String(_sel.pid) !== String(_editProjectId)) return;
+  var ack = selCanAck(getProj(_sel.pid)) ? _sel.rows.filter(function(x){ return selLive(x) && !selMine(x); }).length : 0;
+  var miss = selCanEdit() ? selMissing().length : 0, n = ack + miss;
+  el.innerHTML = n ? '<span style="background:var(--ac);color:var(--kmi);border-radius:100px;padding:1px 7px;font-size:11px;font-weight:700" title="' +
+    [ack ? ack + ' to acknowledge' : '', miss ? miss + ' approved sample submittal' + (miss === 1 ? '' : 's') + ' with no selection' : ''].filter(Boolean).join(', ') + '">' + n + '</span>' : '';
+}
+async function renderProjectSelections() {
+  var el = g('nprj-selections-section'); if (!el) return;
+  var pid = _editProjectId;
+  if (!pid) { el.innerHTML = '<div class="card" style="color:#888">Save the project first.</div>'; return; }
+  if (!hasRead('view-selections')) { el.innerHTML = ''; return; }
+  if (_sel.ok && String(_sel.pid) === String(pid)) selPaintProject();
+  else el.innerHTML = '<div class="card" style="color:#888">Loading selections\u2026</div>';
+  await selLoad(pid);
+  if (selTabOpen() && String(_editProjectId) === String(pid)) selPaintProject();
+}
+function selPaintProject() {
+  var el = g('nprj-selections-section'); if (!el) return;
+  selTabCount();
+  if (!_sel.ok) { el.innerHTML = '<div class="card" style="color:#A32D2D">Selections couldn\'t be loaded. <a href="javascript:void(0)" onclick="renderProjectSelections()">Try again</a><div style="font-size:12px;color:#888;margin-top:4px">' + subEsc(_sel.err) + '</div></div>'; return; }
+  var p = getProj(_sel.pid), edit = selCanEdit(), crew = selCrew(p), can = selCanAck(p), h = '';
+  // Lines waiting on an approval are office business until they're approved.
+  var all = _sel.rows.filter(function(x){ return selLive(x) || selSuperseded(x) || edit; });
+  var miss = edit ? selMissing() : [];
+  if (miss.length) h += '<div style="background:#FFF6E0;border:1px solid #E3C77A;border-radius:8px;padding:11px 14px;font-size:13px;margin-bottom:12px"><strong>' + miss.length + ' approved sample submittal' + (miss.length === 1 ? ' has' : 's have') + ' no selection entered.</strong> ' +
+    miss.map(function(b){ return '<a href="javascript:void(0)" onclick="subEditForProject(' + b.id + ',' + b.project_id + ')" style="color:var(--kmi);font-weight:600">' + subEsc(selSubNo(b)) + '</a> ' + subEsc(b.item_name || ''); }).join(' \u00b7 ') + '</div>';
+  var cats = []; all.forEach(function(x){ if (cats.indexOf(x.category) < 0) cats.push(x.category); }); cats.sort();
+  if (_sel.cat && cats.indexOf(_sel.cat) < 0) _sel.cat = '';
+  h += '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px"><div style="display:flex;gap:6px;flex-wrap:wrap">' + [''].concat(cats).map(function(c, i){
+      var on = _sel.cat === c; return '<button type="button" class="btn btn-sm" aria-pressed="' + on + '" data-i="' + (i - 1) + '" onclick="selPickFilter(' + (i - 1) + ')" style="border-radius:100px;' + (on ? 'background:var(--kmi);color:#fff;border-color:var(--kmi)' : '') + '">' + subEsc(c || 'All') + '</button>'; }).join('') + '</div>' +
+    '<div style="display:flex;gap:12px;align-items:center"><label style="display:flex;gap:7px;align-items:center;text-transform:none;letter-spacing:0;font-size:13px;font-weight:400;cursor:pointer"><input type="checkbox" style="width:16px;height:16px"' + (_sel.showSup ? ' checked' : '') + ' onchange="_sel.showSup=this.checked;selPaintProject()">Show superseded</label>' +
+      '<button type="button" class="btn btn-sm" onclick="renderProjectSelections()">\u21bb Refresh</button></div></div>';
+  _sel.cats = cats;
+  var rows = all.filter(function(x){ return (!_sel.cat || x.category === _sel.cat) && (_sel.showSup || !selSuperseded(x)); });
+  rows.sort(function(a, b){ return a.category.localeCompare(b.category) || (selSuperseded(a) ? 0 : 1) - (selSuperseded(b) ? 0 : 1) || a.id - b.id; });
+  if (!rows.length) { el.innerHTML = h + '<div class="card" style="color:#888;font-size:13px">' + (all.length ? 'Nothing matches.' : 'No approved selections on this job yet.' + (edit ? ' Open a sample submittal and fill in Approved selections.' : '')) + '</div>'; return; }
+  h += '<div class="card" style="padding:0;overflow-x:auto"><table style="width:100%;font-size:13px;min-width:900px"><thead style="background:#fafafa"><tr>' +
+    ['Material', 'Color', 'Manufacturer / product', 'Applies to', 'Source', 'Field acknowledged'].map(function(t){ return '<th style="padding:9px 11px;text-align:left">' + t + '</th>'; }).join('') + '</tr></thead><tbody>' +
+    rows.map(function(x){
+      var sup = selSuperseded(x), live = selLive(x), st = sup ? 'text-decoration:line-through;color:#6B6F80' : '', by = sup ? selReplacement(x).filter(selLive) : [];
+      var tag = sup ? '<div style="font-weight:500;font-size:11px;color:#8A2A2A">Superseded' + (by.length ? ', now ' + subEsc(by.map(function(n){ return n.color || n.category; }).join(', ')) : '') + '</div>'
+        : !live ? '<div style="font-weight:500;font-size:11px;color:#8A5300">Waiting on approval, field can\'t see it</div>'
+        : x.superseded_at ? '<div style="font-weight:500;font-size:11px;color:#8A5300">Ends when ' + subEsc(selSubNo(selSub(x.superseded_on_submittal_id))) + ' is approved</div>' : '';
+      return '<tr style="border-top:1px solid #eee;' + (sup ? 'background:#FAFAFA' : '') + '"><td style="padding:10px 11px;font-weight:600">' + subEsc(x.category) + tag + '</td>' +
+        '<td style="padding:10px 11px"><span style="display:flex;gap:8px;align-items:center">' + selSwatch(x, 20) + '<span style="' + st + '">' + subEsc(x.color || '\u2014') + '</span></span></td>' +
+        '<td style="padding:10px 11px;' + st + '">' + (selMaker(x) || '\u2014') + '</td>' +
+        '<td style="padding:10px 11px;' + st + '">' + subEsc(x.applies_to) + (x.conditions ? '<div style="font-size:12px;color:#5A607A">' + subEsc(x.conditions) + '</div>' : '') + '</td>' +
+        '<td style="padding:10px 11px">' + selSrcHtml(x) + '</td><td style="padding:10px 11px;font-size:12px">' + selAckHtml(x, crew) +
+        (live && can && !selMine(x) ? '<button type="button" class="btn btn-sm btn-p" style="margin-top:5px" onclick="selAck(' + x.id + ',this)">Acknowledge</button>' : '') + '</td></tr>';
+    }).join('') + '</tbody></table></div>';
+  el.innerHTML = h;
+}
+function selPickFilter(i) { _sel.cat = i < 0 ? '' : ((_sel.cats || [])[i] || ''); selPaintProject(); }
+
+// ═══ 3. The phone page ════════════════════════════════════════════════
+function mobOpenSelectionsForProject(pid) { _mobileSelectedProjectId = pid; nav('m-selections'); }
+async function renderMobileSelections() {
+  var body = g('m-sel-body'); if (!body) return;
+  var p = _mobileSelectedProjectId ? getProj(_mobileSelectedProjectId) : null;
+  if (!p || !_canAccessProject(p)) { nav('m-projects'); return; }
+  var hd = g('m-sel-heading'); if (hd) hd.textContent = 'Selections \u2014 ' + (p.number || '');
+  selMobTabs('m-sel-tabs', p.id, 'selections');
+  body.innerHTML = '<div class="mob-list-empty">Loading selections\u2026</div>';
+  await selLoad(p.id);
+  var pg = document.querySelector('.pg.active');
+  if (pg && pg.id === 'pg-m-selections' && String(_mobileSelectedProjectId) === String(p.id)) selPaintMobile();
+}
+function selPaintMobile() {
+  var body = g('m-sel-body'); if (!body) return;
+  if (!_sel.ok) { body.innerHTML = '<div class="mob-list-empty">Selections couldn\'t be loaded. Check the connection.<br><button class="btn" style="margin-top:12px;min-height:44px" onclick="renderMobileSelections()">Try again</button></div>'; return; }
+  var can = selCanAck(getProj(_sel.pid)), live = _sel.rows.filter(selLive), todo = can ? live.filter(function(x){ return !selMine(x); }) : [], h = '';
+  if (!live.length) h += '<div class="mob-list-empty">No approved selections on this job yet.</div>';
+  if (todo.length) h += '<div style="background:#FFF6E0;border:1px solid #E3C77A;border-radius:10px;padding:10px 14px;font-size:14px;color:#5C4410;margin-bottom:10px"><strong>' + todo.length + ' to acknowledge</strong></div>';
+  live.sort(function(a, b){ return (todo.indexOf(a) < 0 ? 1 : 0) - (todo.indexOf(b) < 0 ? 1 : 0) || a.category.localeCompare(b.category) || a.id - b.id; });
+  live.forEach(function(x){
+    var mine = selMine(x), due = can && !mine, was = x.replaces_id ? _selRow(x.replaces_id) : null, src = selSource(x);
+    h += '<div style="background:#fff;border:1px solid ' + (due ? 'var(--ac)' : '#E2E3E8') + ';border-radius:12px;padding:13px;margin-bottom:10px"><div style="display:flex;gap:12px;align-items:center">' + selSwatch(x, 44) +
+      '<div style="min-width:0"><div style="font-size:11px;font-weight:700;color:#4A4F63;text-transform:uppercase;letter-spacing:.4px">' + subEsc(x.category) + '</div><div style="font-size:17px;font-weight:700;color:var(--kmi);overflow-wrap:anywhere">' + subEsc(x.color || x.product || x.category) + '</div>' +
+      '<div style="font-size:13px;color:#5A607A">' + selMaker(x) + '</div></div></div>' +
+      '<div style="font-size:14px;background:#F3F4F9;border-radius:8px;padding:9px 11px;margin-top:10px"><strong>Where:</strong> ' + subEsc(x.applies_to) + (x.conditions ? '<div style="margin-top:4px"><strong>Notes:</strong> ' + subEsc(x.conditions) + '</div>' : '') + '</div>' +
+      (was && selSuperseded(was) ? '<div style="font-size:13px;color:#8A2A2A;font-weight:600;margin-top:8px">Replaces ' + subEsc(was.color || was.category) + (was.color && was.color !== x.color ? '. Don\'t use ' + subEsc(was.color) + (was.applies_to !== x.applies_to ? ' for ' + subEsc(was.applies_to) : ' here') : '') + '.</div>' : '') +
+      '<div style="font-size:12px;color:#777;margin-top:8px">Submittal ' + subEsc(selSubNo(src)) + (src && src.response_date ? ', approved ' + ocoFmtDate(src.response_date) : '') + '</div>' +
+      (due ? '<button type="button" onclick="selAck(' + x.id + ',this)" style="font:inherit;font-size:16px;font-weight:600;width:100%;min-height:48px;margin-top:10px;border-radius:10px;border:none;background:var(--kmi);color:#fff">Acknowledge</button>' : '') +
+      (mine ? '<div style="font-size:13px;color:#1F4D2A;font-weight:600;margin-top:8px">\u2713 You acknowledged ' + _selWhen(mine.acked_at, true) + '</div>' : '') + '</div>';
+  });
+  var old = _sel.rows.filter(selSuperseded);
+  if (old.length) h += '<div class="mob-section-hdr">No longer used <span class="mob-section-hdr-count">' + old.length + '</span></div>' + old.map(function(x){
+    return '<div style="background:#FAFAFA;border:1px solid #E2E3E8;border-radius:10px;padding:10px 13px;margin-bottom:8px;font-size:13px;color:#6B6F80;text-decoration:line-through">' + subEsc(x.category + (x.color ? ' \u2014 ' + x.color : '')) + ' \u00b7 ' + subEsc(x.applies_to) + '</div>'; }).join('');
+  body.innerHTML = h;
+}
+// The two sub tabs, on the phone's submittals of one job and its selections.
+function selMobTabs(id, pid, on) {
+  var el = g(id); if (!el) return;
+  var show = !!pid && hasRead('view-selections');
+  el.style.display = show ? '' : 'none';
+  el.innerHTML = !show ? '' :
+    '<div class="tab' + (on === 'submittals' ? ' active' : '') + '" onclick="mobOpenSubmittalsForProject(' + pid + ')">Submittals</div>' +
+    '<div class="tab' + (on === 'selections' ? ' active' : '') + '" onclick="mobOpenSelectionsForProject(' + pid + ')">Selections</div>';
+}
+// The phone's job page: a line that shows only while something waits for this
+// person. Otherwise selections are under the job's submittals.
+async function selMobileCount(pid) {
+  var p = getProj(pid);
+  if (!g('m-pd-sel') || !hasRead('view-selections') || !selCanAck(p) || !await selLoad(pid)) return;
+  var el = g('m-pd-sel'), n = _sel.rows.filter(function(x){ return selLive(x) && !selMine(x); }).length;
+  if (!el || String(_mobileSelectedProjectId) !== String(pid)) return;
+  el.innerHTML = !n ? '' : '<button type="button" onclick="mobOpenSelectionsForProject(' + pid + ')" style="font:inherit;font-size:14px;font-weight:600;width:100%;min-height:48px;margin:12px 0 0;padding:10px 14px;border-radius:10px;border:1px solid #E3C77A;background:#FFF6E0;color:#5C4410;text-align:left">' +
+    n + ' approved selection' + (n === 1 ? '' : 's') + ' to acknowledge \u203a</button>';
+}
 
 function renderSubmittalResponseDocs() {
   var card = g('esb-response-docs-card');
@@ -40045,6 +40635,7 @@ var NPRJ_TAB_PERMS = {
 function npTabAllowed(tab) {
   var a = NPRJ_TAB_PERMS[tab];
   if (!a) { _permWarn('unmapped project tab: ' + tab); return false; }   // PFC1
+  if (tab === 'submittals' && canAccess('view-selections') !== 'none') return true;   // SELECT1: holds Selections too
   return canAccess(a) !== 'none';
 }
 function applyProjectTabPermissions() {
@@ -40147,6 +40738,7 @@ function npSwTab(tab, el) {
   if (tab === 'quality' && typeof renderProjectQuality === 'function') {
     try { renderProjectQuality(); } catch(e) { console.warn('renderProjectQuality error', e); }
   }
+  try { selSubTabs(tab, !!el); } catch(e) { console.warn('selSubTabs error', e); }   // SELECT1
   // Overview — recomputed on every open. Cheap, and it means the tile numbers
   // cannot go stale behind an edit made on another tab.
   if (tab === 'overview' && typeof renderProjectOverviewTab === 'function') {
@@ -40546,7 +41138,7 @@ function renderProjectOverviewTab() {
     return typeof _isOverdue === 'function' && _isOverdue(s.dueDate);
   }).length;
 
-  if (!npTabAllowed('submittals')) {
+  if (canAccess('view-submittals') === 'none') {   // SELECT1: the tab also opens for Selections
     /* omitted — no view-submittals */
   } else if (!psub.length) {
     tiles.push(_ovEmptyTile('Submittals', 'Open items', 'Nothing open',
@@ -70203,7 +70795,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-29-BSTORE1';   // BSTORE1: the browser's copy moved to IndexedDB, unsent work kept on its own, was 2026-12-29-CASHAP1
+var KMI_BUILD = '2026-12-29-SELECT1';   // SELECT1: approved selections (submittal card with approval check, sub tab under Submittals, phone page), was 2026-12-29-BSTORE1
 
 var _kmiSessionId = (function(){
   try {
