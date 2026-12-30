@@ -3934,6 +3934,19 @@ body.kai-open #kai-panel{display:flex}
     <div id="ncor-unit-pricing-body"></div>
   </div>
 
+  <!-- CORATT1: vendor invoices and other backup; prints at the end of the COR PDF -->
+  <div class="card" id="ncor-section-attachments" style="display:none">
+    <div class="ch">
+      <span class="ct">Invoices and backup<span id="ncor-att-count"></span></span>
+      <span id="ncor-att-btns" style="display:none">
+        <button class="btn btn-sm" id="ncor-att-up-btn" onclick="g('ncor-att-file').click()">+ Upload files</button>
+        <button class="btn btn-sm" onclick="corAttOpenAp()" style="margin-left:6px">+ From AP</button>
+        <input type="file" id="ncor-att-file" multiple accept="application/pdf,image/jpeg,image/png,.pdf,.jpg,.jpeg,.png" onchange="corAttFiles(this)" style="display:none">
+      </span>
+    </div>
+    <div id="ncor-att-body"></div>
+  </div>
+
   <!-- Grand total -->
   <div class="card" id="ncor-section-totals">
     <div class="ch"><span class="ct">Grand total</span></div>
@@ -10868,6 +10881,7 @@ function renderMaterialTemplates() {
             '<th style="padding:6px 8px;text-align:left">Description</th>' +
             '<th style="padding:6px 8px;text-align:left;width:80px">Unit</th>' +
             '<th style="padding:6px 8px;text-align:left;width:140px">Cost code</th>' +
+            '<th style="padding:6px 8px;text-align:left;width:60px">Class</th>' +   // MATCLASS1
             '<th style="padding:6px 8px;text-align:right;width:120px">Unit cost</th>' +
             '<th style="padding:6px 8px;width:120px"></th>' +
           '</tr></thead><tbody>';
@@ -10880,6 +10894,7 @@ function renderMaterialTemplates() {
             '<td style="padding:6px 8px">' + matEsc(line.unit || '') + '</td>' +
             '<td style="padding:6px 8px"><span style="font-family:monospace;font-size:11px">' + matEsc(line.costCode || '—') + '</span>' +
               (ccDesc ? '<span style="color:#888;font-size:10px;margin-left:4px">' + matEsc(ccDesc) + '</span>' : '') + '</td>' +
+            '<td style="padding:6px 8px;font-family:monospace;font-size:11px">' + matEsc(line.costClass || '2') + '</td>' +
             '<td style="padding:6px 8px;text-align:right;font-family:monospace">' + fmtC(line.defaultUnitCost) + '</td>' +
             '<td style="padding:6px 8px;text-align:right">' +
               '<button class="btn btn-sm" onclick="showEditMatTmplLine(\'' + tmpl.id + '\',\'' + line.id + '\')">Edit</button> ' +
@@ -10960,7 +10975,7 @@ function duplicateMatTmpl(id) {
     label: (t.label || '') + ' (copy)',
     lines: (t.lines || []).map(function(l){
       return {id:'ml' + Date.now() + '_' + Math.random().toString(36).slice(2,8),
-              description:l.description, unit:l.unit, costCode:l.costCode, defaultUnitCost:l.defaultUnitCost};
+              description:l.description, unit:l.unit, costCode:l.costCode, costClass:l.costClass || '', defaultUnitCost:l.defaultUnitCost};
     })
   };
   db.materialTemplates.push(copy);
@@ -11018,6 +11033,7 @@ function _showMatTmplLineModal(line) {
         '<input id="ml-cost" type="number" min="0" step="0.01" value="' + (line ? (line.defaultUnitCost || '') : '') + '"></div>' +
       '<div class="fgr full"><label>Cost code *</label><select id="ml-cc">' + ccOpts + '</select>' +
         '<div style="font-size:11px;color:#888;margin-top:4px">Only <code>isBudgetable</code> codes are shown.</div></div>' +
+      '<div class="fgr full"><label>Cost class</label><select id="ml-cls">' + _matClassOptions(line ? line.costClass : '', '2 \u2014 Materials (standard)') + '</select></div>' +   // MATCLASS1
     '</div>' +
     '<div class="mbtns">' +
       '<button class="btn" onclick="closeModal();">Cancel</button>' +
@@ -11032,6 +11048,7 @@ function saveMatTmplLine(lineId) {
   var desc = (g('ml-desc').value || '').trim();
   var unit = (g('ml-unit').value || '').trim();
   var cc   = (g('ml-cc').value   || '').trim();
+  var cls  = _matClassNorm(g('ml-cls') ? g('ml-cls').value : '');   // MATCLASS1
   var cost = parseFloat(g('ml-cost').value) || 0;
   if (!desc) { alert('Please enter a description.'); return; }
   if (!unit) { alert('Please select a unit.'); return; }
@@ -11042,13 +11059,14 @@ function saveMatTmplLine(lineId) {
       line.description = desc;
       line.unit = unit;
       line.costCode = cc;
+      line.costClass = cls;
       line.defaultUnitCost = cost;
     }
   } else {
     t.lines = t.lines || [];
     t.lines.push({
       id: 'ml' + Date.now() + '_' + Math.random().toString(36).slice(2,8),
-      description: desc, unit: unit, costCode: cc, defaultUnitCost: cost
+      description: desc, unit: unit, costCode: cc, costClass: cls, defaultUnitCost: cost
     });
   }
   saveDB();
@@ -11068,7 +11086,7 @@ function rmMatTmplLine(tmplId, lineId) {
 
 // ── CSV import — seeds a brand-new template from a CSV file ─────────
 // Required columns: label, description, unit, cost_code
-// Optional column:  default_unit_cost (defaults to 0)
+// Optional columns: default_unit_cost (defaults to 0), cost_class (blank = 2)
 // All rows in one file go into ONE template (the value of `label` on the
 // first data row is the template label; if subsequent rows have a different
 // label, they're routed to additional templates of that name).
@@ -11113,10 +11131,12 @@ function importMaterialTemplateCSV(ev) {
           if (!unit) { skipped.push(label + ': "' + desc + '" missing unit'); return; }
           if (!cc)   { skipped.push(label + ': "' + desc + '" missing cost_code'); return; }
           if (!validCodes[cc]) { skipped.push(label + ': "' + desc + '" cost code ' + cc + ' is not isBudgetable or not in master'); return; }
+          var cls  = _matClassNorm(r.cost_class);   // MATCLASS1
+          if (!_matClassOk(cls)) { skipped.push(label + ': "' + desc + '" cost class ' + cls + ' is not one a material can use'); return; }
           if (MATERIAL_UNITS.indexOf(unit) === -1) { skipped.push(label + ': "' + desc + '" unit "' + unit + '" not in standard list (' + MATERIAL_UNITS.join(', ') + ')'); return; }
           lines.push({
             id: 'ml' + Date.now() + '_' + Math.random().toString(36).slice(2,8),
-            description: desc, unit: unit, costCode: cc, defaultUnitCost: cost
+            description: desc, unit: unit, costCode: cc, costClass: cls, defaultUnitCost: cost
           });
         });
         if (!lines.length) return;
@@ -11322,6 +11342,7 @@ function renderProjectMaterialList() {
         '<th style="padding:6px 8px;text-align:left">Description</th>' +
         '<th style="padding:6px 8px;text-align:left;width:80px">Unit</th>' +
         '<th style="padding:6px 8px;text-align:left;width:140px">Cost code</th>' +
+        '<th style="padding:6px 8px;text-align:left;width:130px" title="Foundation cost class for change orders. Blank = 2, Materials. Winter protection is code 5000, class 7.">Cost class</th>' +   // MATCLASS1
         '<th style="padding:6px 8px;text-align:right;width:120px">Unit cost ($)</th>' +
         '<th style="padding:6px 8px;text-align:right;width:90px" title="Lead time in days — used by the Procurement report to suggest when to order">Lead (d)</th>' +
         '<th style="padding:6px 8px;text-align:left;width:140px">Source</th>' +
@@ -11332,6 +11353,7 @@ function renderProjectMaterialList() {
         '<td style="padding:4px 6px"><input style="width:100%;padding:5px 7px;font-size:12px" data-mat-id="' + matEsc(row.id) + '" data-mat-fld="description" value="' + matEsc(row.description || '') + '" oninput="onProjMatRowEdit(this)"></td>' +
         '<td style="padding:4px 6px">' + _matUnitSelect(row) + '</td>' +
         '<td style="padding:4px 6px">' + _matCostCodeSelect(row) + '</td>' +
+        '<td style="padding:4px 6px">' + _matCostClassSelect(row) + '</td>' +
         '<td style="padding:4px 6px"><input type="number" min="0" step="0.01" style="width:100%;padding:5px 7px;font-size:12px;text-align:right" data-mat-id="' + matEsc(row.id) + '" data-mat-fld="unitCost" value="' + (row.unitCost || 0) + '" oninput="onProjMatRowEdit(this)"></td>' +
         '<td style="padding:4px 6px"><input type="number" min="0" step="1" style="width:100%;padding:5px 7px;font-size:12px;text-align:right" data-mat-id="' + matEsc(row.id) + '" data-mat-fld="leadTimeDays" value="' + (row.leadTimeDays != null ? row.leadTimeDays : '') + '" placeholder="—" oninput="onProjMatRowEdit(this)"></td>' +
         '<td style="padding:4px 6px;font-size:11px;color:#888">' + matEsc(row.sourceLabel || 'Custom') + '</td>' +
@@ -11365,6 +11387,31 @@ function _matCostCodeSelect(row) {
   return '<select style="width:100%;padding:5px 7px;font-size:12px" data-mat-id="' + matEsc(row.id) + '" data-mat-fld="costCode" onchange="onProjMatRowEdit(this)">' +
     '<option value="">—</option>' + opts +
   '</select>';
+}
+
+// MATCLASS1: Foundation cost class beside the cost code. Blank means class 2,
+// which is what every material was before, so nothing already saved changes.
+// Labor (1), subs (3) and quantity (0) are left out: a COR has its own sections for those.
+function _matClassNorm(v) { v = String(v == null ? '' : v).trim(); return v === '2' ? '' : v; }
+function _matClassList() {
+  return (db.costClasses || []).filter(function(c){ return c.active !== false && ['0','1','3'].indexOf(String(c.classNo)) === -1; })
+    .sort(function(a,b){ return Number(a.classNo) - Number(b.classNo); });
+}
+function _matClassOk(cls) { return !cls || _matClassList().some(function(c){ return String(c.classNo) === cls; }); }
+function _matClassOptions(cur, blankLabel) {
+  cur = _matClassNorm(cur);
+  var found = !cur;
+  var opts = _matClassList().filter(function(c){ return String(c.classNo) !== '2'; }).map(function(c){
+    var n = String(c.classNo), sel = n === cur;
+    if (sel) found = true;
+    return '<option value="' + matEsc(n) + '"' + (sel ? ' selected' : '') + '>' + matEsc(n + (c.description ? ' \u2014 ' + c.description : '')) + '</option>';
+  }).join('');
+  if (!found) opts = '<option value="' + matEsc(cur) + '" selected>' + matEsc(cur) + '</option>' + opts;   // never hide a saved value
+  return '<option value="">' + matEsc(blankLabel) + '</option>' + opts;
+}
+function _matCostClassSelect(row) {
+  return '<select style="width:100%;padding:5px 7px;font-size:12px" data-mat-id="' + matEsc(row.id) + '" data-mat-fld="costClass" onchange="onProjMatRowEdit(this)">' +
+    _matClassOptions(row.costClass, '2 \u2014 Materials') + '</select>';
 }
 
 function onProjMatRowEdit(inp) {
@@ -11412,6 +11459,7 @@ function applyMaterialTemplate() {
       description: l.description,
       unit: l.unit,
       costCode: l.costCode,
+      costClass: _matClassNorm(l.costClass),   // MATCLASS1
       unitCost: Number(l.defaultUnitCost) || 0,
       sourceTemplateId: tmpl.id,
       sourceLabel: tmpl.label || '',
@@ -11435,7 +11483,7 @@ function addCustomMaterialRow() {
   p.materialList = p.materialList || [];
   p.materialList.push({
     id: 'pml' + Date.now() + '_' + Math.random().toString(36).slice(2,8),
-    description: '', unit: '', costCode: '', unitCost: 0,
+    description: '', unit: '', costCode: '', costClass: '', unitCost: 0,
     sourceTemplateId: null, sourceLabel: 'Custom', appliedAt: new Date().toISOString()
   });
   saveDB();
@@ -11466,7 +11514,7 @@ function showBulkAddMaterialModal() {
 
   showModal('<button class="xbtn" onclick="closeModal();">&#215;</button>' +
     '<div class="mt">Bulk-add material rows</div>' +
-    '<div class="msb">Paste lines from a vendor quote. One row per line, four fields per row: <strong>description, unit, cost code, unit cost</strong>. Tab-separated or comma-separated both work. Header rows, blank lines, and lines that don\'t match the format are skipped.</div>' +
+    '<div class="msb">Paste lines from a vendor quote. One row per line, four fields per row: <strong>description, unit, cost code, unit cost</strong>. A fifth field, <strong>cost class</strong>, is optional (blank is 2, materials). Tab-separated or comma-separated both work. Header rows, blank lines, and lines that don\'t match the format are skipped.</div>' +
     '<div style="margin:12px 0">' +
       '<div class="fgr full" style="margin-bottom:10px"><label>Quote source label <span style="font-weight:400;color:#888">(optional)</span></label>' +
         '<input id="bulk-mat-source" placeholder="e.g. ABC Stone — 4/15/26 quote" maxlength="80"></div>' +
@@ -11512,7 +11560,7 @@ function _classifyBulkMatLine(cells) {
   var cost = parseFloat(costStr);
   if (!desc) return null;
   if (isNaN(cost) || cost < 0) return null;
-  return { description: desc, unit: unit, costCode: cc, unitCost: cost };
+  return { description: desc, unit: unit, costCode: cc, unitCost: cost, costClass: _matClassNorm(cells[4]) };   // MATCLASS1
 }
 
 function applyBulkAddMaterial() {
@@ -11559,6 +11607,10 @@ function applyBulkAddMaterial() {
       rejectedReasons.push('Line ' + (idx+1) + ' "' + parsed.description.slice(0,40) + '": cost code "' + parsed.costCode + '" not isBudgetable');
       return;
     }
+    if (!_matClassOk(parsed.costClass)) {   // MATCLASS1
+      rejectedReasons.push('Line ' + (idx+1) + ' "' + parsed.description.slice(0,40) + '": cost class "' + parsed.costClass + '" is not one a material can use');
+      return;
+    }
     // Dedupe by description
     var d = parsed.description.toLowerCase().trim();
     if (existing[d]) { skippedDuplicates++; return; }
@@ -11568,6 +11620,7 @@ function applyBulkAddMaterial() {
       description: parsed.description,
       unit: unit,
       costCode: parsed.costCode,
+      costClass: parsed.costClass,
       unitCost: parsed.unitCost,
       sourceTemplateId: null,
       sourceLabel: importLabel,
@@ -20263,7 +20316,7 @@ function _tmAttDrawBand(doc, pw, t, row, idx, total, cont) {
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(9);
   doc.setTextColor(30, 36, 72);
-  doc.text('KMI Construction  |  T&M Ticket ' + (t.ticketNumber || ''), M, 26);
+  doc.text('KMI Construction  |  ' + (t.bandLabel || 'T&M Ticket ' + (t.ticketNumber || '')), M, 26);   // CORATT1
   doc.text('Attachment ' + idx + ' of ' + total + (cont ? ' (cont.)' : ''), pw - M, 26, { align: 'right' });
   doc.setFontSize(10);
   doc.setTextColor(26, 26, 26);
@@ -20372,6 +20425,393 @@ async function _tmAttAppendAllToJsPdf(doc, t) {
     }
   }
   return added;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// CORATT1 — invoices and other backup on a COR
+// ═══════════════════════════════════════════════════════════════════════
+//   One row per file in kmi_cor_attachments, written one at a time. Do NOT
+//   add the table to the push arrays.
+//   Two ways in: upload files (stored under cors/<cor id>/attachments/), or
+//   pick an invoice already in AP for the job (a pointer: the PDF stays in AP
+//   and is read under AP's own rules).
+//   They print at the end of the COR PDF, after the tickets, each with its
+//   caption: Download, the customer email and the SharePoint copy alike.
+//   They never touch a price. Changeable while the COR is a Draft; the
+//   database enforces the same.
+//   A file that can't be read stops the email, and shows as a page that says
+//   so plus a message everywhere else. It is never left out silently.
+var COR_ATT_TABLE = 'kmi_cor_attachments';
+var _corAttRows = {};      // corId -> rows from the last fetch
+var _corAttAp = {};        // AP invoice id -> its AP record, when this person can see it
+var _corAttBusy = false;
+var _corAttPick = null;    // state of the AP picker
+
+function _corAttMissingTable(e) { return !!e && /^(PGRST205|42P01)$/.test(String(e.code || '')); }
+function _corAttOff(c) { return !!c && corIsBackCharge(c.corType); }
+function _corAttCanChange(c) { return !!c && !!c.id && corCanEdit(c); }
+
+async function _corAttAll(build) {   // every row, not just the first 1,000
+  var out = [];
+  for (var from = 0; ; from += 1000) {
+    var r = await build().range(from, from + 999);
+    if (r.error) throw r.error;
+    out = out.concat(r.data || []);
+    if (!r.data || r.data.length < 1000) return out;
+  }
+}
+
+async function _corAttFetch(corId) {
+  if (!supabaseClient) throw new Error('Not connected to Supabase.');
+  var r = await supabaseClient.from(COR_ATT_TABLE).select('*').eq('cor_id', corId)
+    .order('created_at', { ascending: true }).order('id', { ascending: true });
+  if (r.error) throw r.error;
+  var rows = r.data || [], ids = rows.map(function(x){ return x.ap_invoice_id; }).filter(Boolean);
+  ids.forEach(function(id){ delete _corAttAp[id]; });
+  if (ids.length) {
+    var a = await supabaseClient.from('kmi_ap_invoices').select('id,vendor_name,invoice_no,total,status,pdf_path,voided_at').in('id', ids);
+    if (a.error) throw a.error;
+    (a.data || []).forEach(function(i){ _corAttAp[i.id] = i; });
+  }
+  _corAttRows[String(corId)] = rows;
+  return rows;
+}
+
+// Why an attachment can't be used, or '' when nothing is known against it.
+function _corAttProblem(row) {
+  if (!row.ap_invoice_id) return '';
+  var i = _corAttAp[row.ap_invoice_id];
+  if (!i) return 'this invoice is no longer in AP, or you are not allowed to open it there';
+  if (!String(i.pdf_path || '').trim()) return 'this invoice has no PDF in AP';
+  return '';
+}
+
+async function _corAttBytes(row) {
+  var why = _corAttProblem(row);
+  if (why) throw new Error(why);
+  var ab = row.ap_invoice_id
+    ? await _fetchAnyBucketFileBytes('ap-invoices', _corAttAp[row.ap_invoice_id].pdf_path)
+    : await _fetchAnyBucketFileBytes(PROJECT_FILES_BUCKET, row.storage_path);
+  if (!ab || !ab.byteLength) throw new Error('the file is empty');
+  return ab;
+}
+
+// ── Card on the COR form ───────────────────────────────────────────────
+async function corAttRender(c) {
+  var card = g('ncor-section-attachments'), body = g('ncor-att-body');
+  if (!card || !body) return;
+  var type = c ? c.corType : (g('ncor-type-display') ? g('ncor-type-display').value : '');
+  if (_smartUpCorMode || corIsBackCharge(type)) { card.style.display = 'none'; return; }
+  card.style.display = '';
+  g('ncor-att-count').textContent = '';
+  g('ncor-att-btns').style.display = 'none';
+  if (!c || !c.id) {
+    body.innerHTML = '<div style="font-size:12px;color:#888">Invoices attach to a saved COR. ' +
+      '<button class="btn btn-sm" style="margin-left:6px" id="ncor-att-savefirst" onclick="corAttSaveFirst()">Save this COR and add invoices</button></div>';
+    return;
+  }
+  body.innerHTML = '<div style="font-size:12px;color:#888">Loading\u2026</div>';
+  var rows;
+  try {
+    rows = await _corAttFetch(c.id);
+  } catch (e) {
+    if (String(_editCorId) !== String(c.id)) return;
+    if (_corAttMissingTable(e)) { card.style.display = 'none'; return; }
+    body.innerHTML = '<div style="font-size:12px;color:#A32D2D">Could not load the attachments: ' + corEsc((e && e.message) || String(e)) + '</div>';
+    return;
+  }
+  if (String(_editCorId) !== String(c.id)) return;   // another COR was opened meanwhile
+  _corAttPaint(c, rows);
+}
+
+function _corAttPaint(c, rows) {
+  var body = g('ncor-att-body'); if (!body) return;
+  var can = _corAttCanChange(c);
+  g('ncor-att-count').textContent = rows.length ? ' (' + rows.length + ')' : '';
+  g('ncor-att-btns').style.display = can ? '' : 'none';
+  var html = '';
+  if (rows.length && (c.status || 'Draft') !== 'Draft') {
+    html += '<div style="background:#FAF8F0;border:0.5px solid var(--ac);border-radius:8px;padding:10px 14px;font-size:12px;color:#5C4510;margin-bottom:12px"><strong>Locked.</strong> This COR is ' +
+      corEsc(c.status) + ', so its attachments can no longer change.</div>';
+  }
+  if (!rows.length) {
+    html += '<div style="padding:16px;color:#aaa;font-size:12px;text-align:center;border:0.5px dashed #ddd;border-radius:6px">' +
+      (can ? 'Optional. Attach vendor invoices or other backup and they print at the end of the COR PDF.' : 'No attachments.') + '</div>';
+  } else {
+    html += '<div style="border:0.5px solid #e5e5e5;border-radius:8px;overflow:hidden">' + rows.map(function(r){
+      var ap = r.ap_invoice_id ? _corAttAp[r.ap_invoice_id] : null, why = _corAttProblem(r);
+      var meta = r.ap_invoice_id
+        ? ['From AP', ap ? corFmtMoney(ap.total) + ' invoice total' : '', r.uploaded_by_name ? 'added by ' + r.uploaded_by_name : '']
+        : [r.file_name || '', _tmAttFmtSize(r.size_bytes), r.uploaded_by_name ? 'added by ' + r.uploaded_by_name : ''];
+      if (ap && ap.voided_at) why = why || 'this invoice was voided in AP after it was attached';
+      return '<div style="display:flex;align-items:center;gap:12px;padding:10px 12px;border-bottom:0.5px solid #eee;flex-wrap:wrap;background:#fff">' +
+        '<div style="width:56px;height:40px;border-radius:6px;background:' + (r.ap_invoice_id ? '#E4EEDB;color:#3B6D11' : '#F6E3D5;color:#8A3B12') + ';font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;flex-shrink:0">' +
+          (r.ap_invoice_id ? 'AP' : _tmAttKind(r.content_type, r.file_name) === 'pdf' ? 'PDF' : 'PHOTO') + '</div>' +
+        '<div style="flex:1 1 260px;min-width:0">' +
+          (can ? '<input value="' + corEsc(r.description) + '" maxlength="300" title="Caption on the PDF page" onchange="corAttCaption(' + Number(r.id) + ',this)" style="width:100%;font-size:13px;font-weight:600;padding:3px 6px">'
+               : '<div style="font-size:13px;font-weight:600;word-break:break-word">' + corEsc(r.description) + '</div>') +
+          '<div style="font-size:12px;color:#666;margin-top:3px;word-break:break-word">' + meta.filter(Boolean).map(corEsc).join(' &middot; ') + '</div>' +
+          (why ? '<div style="font-size:12px;color:#A32D2D;margin-top:3px">' + corEsc(why.charAt(0).toUpperCase() + why.slice(1)) + '.</div>' : '') +
+        '</div>' +
+        '<div style="display:flex;gap:6px"><button class="btn btn-sm" onclick="corAttView(' + Number(r.id) + ')">View</button>' +
+        (can ? '<button class="btn btn-sm" style="color:#A32D2D" onclick="corAttRemove(' + Number(r.id) + ')">Remove</button>' : '') + '</div></div>';
+    }).join('') + '</div>';
+    if (can) html += '<div style="font-size:11px;color:#888;margin-top:6px">The caption prints above each page. Attaching an invoice does not change any price on this COR.</div>';
+  }
+  body.innerHTML = html + '<div id="ncor-att-msg" style="font-size:12px;color:#A32D2D;margin-top:8px;white-space:pre-line"></div>';
+}
+
+function _corAttMsg(text) { var el = g('ncor-att-msg'); if (el) el.textContent = text || ''; }
+function _corAttWhy(e) {
+  var m = (e && e.message) || String(e);
+  if (/row-level security|permission denied/i.test(m)) return 'this COR has been sent, or you do not have permission';
+  if (/foreign key/i.test(m)) return 'this COR has not reached the cloud yet. Save it again first';
+  return m;
+}
+function _corAttMe() { return _currentUser ? ((_currentUser.firstName || '') + ' ' + (_currentUser.lastName || '')).trim() : ''; }
+
+// A new COR: save it, then come straight back to it with the card in view.
+async function corAttSaveFirst() {
+  var had = {}, ret = _corReturnToProject, btn = g('ncor-att-savefirst');
+  (db.cors || []).forEach(function(c){ had[String(c.id)] = true; });
+  if (btn) btn.disabled = true;
+  try { await saveCor(); } finally { if (btn) btn.disabled = false; }
+  var c = (db.cors || []).find(function(x){ return !had[String(x.id)]; });
+  if (!c) return;                          // something was missing; saveCor said what
+  viewCor(c.id);
+  _corReturnToProject = ret;
+  var card = g('ncor-section-attachments'); if (card) card.scrollIntoView({ block: 'center' });
+}
+
+// ── Upload, one file or many ───────────────────────────────────────────
+async function corAttFiles(input) {
+  var files = Array.prototype.slice.call((input && input.files) || []);
+  if (input) input.value = '';
+  var c = _corCurrent();
+  if (!files.length || _corAttBusy) return;
+  if (!_corAttCanChange(c)) { alert('Attachments can only change while the COR is a Draft.'); return; }
+  _corAttBusy = true;
+  var bad = [], btn = g('ncor-att-up-btn'), label = btn ? btn.textContent : '';
+  try {
+    for (var i = 0; i < files.length; i++) {
+      if (btn) { btn.disabled = true; btn.textContent = 'Uploading ' + (i + 1) + ' of ' + files.length + '\u2026'; }
+      try { await _corAttUploadOne(c, files[i]); }
+      catch (e) { console.warn('[coratt] upload', e); bad.push(files[i].name + ': ' + _corAttWhy(e)); }
+    }
+  } finally {
+    _corAttBusy = false;
+    if (btn) { btn.disabled = false; btn.textContent = label; }
+  }
+  await corAttRender(c);
+  if (bad.length && String(_editCorId) === String(c.id)) _corAttMsg('Not attached:\n' + bad.join('\n'));
+}
+
+async function _corAttUploadOne(c, file) {
+  var kind = _tmAttKind(file.type, file.name);
+  if (!kind) throw new Error('only PDF, JPG or PNG files can be attached');
+  if (file.size > TM_ATT_MAX_BYTES) throw new Error('larger than 20 MB');
+  var blob = file, type = 'application/pdf', name = file.name || 'attachment.pdf';
+  if (kind === 'image') { var prep = await _tmAttPrepareImage(file); blob = prep.blob; type = prep.contentType; }
+  else {   // a locked or broken PDF is better found now than when the COR goes out
+    try { await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise; }
+    catch (e) { throw new Error(/password/i.test((e && e.name) || '') ? 'this PDF is locked with a password' : 'this PDF could not be opened'); }
+  }
+  var safe = String(name).replace(/[^a-zA-Z0-9._-]+/g, '_').slice(-80);
+  var path = 'cors/' + c.id + '/attachments/' + Date.now() + '_' + safe;
+  var up = await supabaseClient.storage.from(PROJECT_FILES_BUCKET).upload(path, blob, { contentType: type, upsert: false });
+  if (up && up.error) throw new Error(up.error.message);
+  var ins = await supabaseClient.from(COR_ATT_TABLE).insert({
+    cor_id: c.id, storage_path: path, file_name: name, content_type: type, size_bytes: blob.size,
+    description: (String(name).replace(/\.[^.]+$/, '').replace(/_+/g, ' ').trim() || 'Attachment').slice(0, 300),
+    uploaded_by_name: _corAttMe()
+  });
+  if (ins.error) {
+    try { supabaseClient.storage.from(PROJECT_FILES_BUCKET).remove([path]).catch(function(){}); } catch (_) {}
+    throw ins.error;
+  }
+}
+
+async function corAttCaption(id, inp) {
+  var c = _corCurrent(), row = ((c && _corAttRows[String(c.id)]) || []).find(function(r){ return String(r.id) === String(id); });
+  if (!row) return;
+  var v = String(inp.value || '').trim();
+  if (!v) { inp.value = row.description; return; }
+  if (v === row.description) return;
+  var r = await supabaseClient.from(COR_ATT_TABLE).update({ description: v }).eq('id', id).select('id');
+  if (r.error || !r.data || !r.data.length) {
+    inp.value = row.description;
+    _corAttMsg('The caption was not saved: ' + _corAttWhy(r.error || new Error('row-level security')) + '.');
+    return;
+  }
+  row.description = v; _corAttMsg('');
+}
+
+async function corAttView(id) {
+  var c = _corCurrent(), row = ((c && _corAttRows[String(c.id)]) || []).find(function(r){ return String(r.id) === String(id); });
+  if (!row || !supabaseClient) return;
+  var why = _corAttProblem(row);
+  if (why) { alert('Could not open it: ' + why + '.'); return; }
+  var win = null; try { win = window.open('', '_blank'); } catch (_) {}   // before any wait, or it is blocked
+  try {
+    var r = await supabaseClient.storage.from(row.ap_invoice_id ? 'ap-invoices' : PROJECT_FILES_BUCKET)
+      .createSignedUrl(row.ap_invoice_id ? _corAttAp[row.ap_invoice_id].pdf_path : row.storage_path, 300);
+    if (r.error || !r.data || !r.data.signedUrl) throw new Error(r.error ? r.error.message : 'no link');
+    if (win) win.location = r.data.signedUrl; else window.open(r.data.signedUrl, '_blank');
+  } catch (e) {
+    if (win) try { win.close(); } catch (_) {}
+    alert('Could not open it: ' + ((e && e.message) || e));
+  }
+}
+
+async function corAttRemove(id) {
+  var c = _corCurrent(), row = ((c && _corAttRows[String(c.id)]) || []).find(function(r){ return String(r.id) === String(id); });
+  if (!row) return;
+  if (!confirm('Take "' + row.description + '" off this COR?' + (row.ap_invoice_id ? '\n\nThe invoice stays in AP.' : ''))) return;
+  var r = await supabaseClient.from(COR_ATT_TABLE).delete().eq('id', row.id).select('id');
+  if (r.error || !r.data || !r.data.length) { alert('It was not removed: ' + _corAttWhy(r.error || new Error('row-level security')) + '.'); await corAttRender(c); return; }
+  if (row.storage_path) { try { await supabaseClient.storage.from(PROJECT_FILES_BUCKET).remove([row.storage_path]); } catch (_) {} }
+  await corAttRender(c);
+}
+
+// ── Pick invoices already in AP for this job ───────────────────────────
+async function corAttOpenAp() {
+  var c = _corCurrent(); if (!_corAttCanChange(c)) return;
+  var p = getProj(c.projectId), job = String((p && p.number) || '').trim();
+  if (!job) { alert('This project has no project number, so its AP invoices can not be looked up.'); return; }
+  _corAttPick = { corId: c.id, job: job, rows: null, q: '', sel: {} };
+  showModal('<button class="xbtn" onclick="closeModal()">&#215;</button><div class="mt">Invoices in AP for ' + corEsc(job) + '</div>' +
+    '<div class="msb">Tick the ones to attach. The list shows what is coded to this job and what you can see in AP. An invoice that is not here can be uploaded as a file.</div>' +
+    '<input id="cor-ap-q" placeholder="Filter by vendor, invoice number or cost code" oninput="corAttApFilter(this.value)" style="width:100%;margin-bottom:10px">' +
+    '<div id="cor-ap-list" style="max-height:380px;overflow-y:auto;border:0.5px solid #e5e5e5;border-radius:6px"><div style="padding:20px;text-align:center;color:#888;font-size:12px">Loading\u2026</div></div>' +
+    '<div id="cor-ap-err" style="color:#A32D2D;font-size:12px;min-height:16px;margin:8px 0;white-space:pre-line"></div>' +
+    '<div class="mbtns"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-p" id="cor-ap-add" onclick="corAttAddAp()" disabled>Attach</button></div>');
+  var st = _corAttPick;
+  try { st.rows = await _corAttApRows(st); }
+  catch (e) {
+    console.warn('[coratt] ap list', e);
+    if (_corAttPick === st && g('cor-ap-list')) g('cor-ap-list').innerHTML = '<div style="padding:20px;text-align:center;color:#A32D2D;font-size:12px">Could not read AP: ' + corEsc((e && e.message) || String(e)) + '</div>';
+    return;
+  }
+  if (_corAttPick === st) _corAttApPaint();
+}
+
+async function _corAttApRows(st) {
+  var cols = 'id,vendor_name,invoice_no,invoice_date,total,status,pdf_path,job_no,voided_at';
+  var got = await Promise.all([
+    _corAttAll(function(){ return supabaseClient.from('kmi_ap_invoice_lines').select('invoice_id').eq('job_no', st.job).order('id'); }),
+    _corAttAll(function(){ return supabaseClient.from('kmi_ap_invoices').select(cols).eq('job_no', st.job).order('id'); })
+  ]);
+  var inv = {}, want = {};
+  got[1].forEach(function(i){ inv[i.id] = i; want[i.id] = true; });
+  got[0].forEach(function(l){ if (l.invoice_id) want[l.invoice_id] = true; });
+  var ids = Object.keys(want), lines = {}, used = {};
+  for (var k = 0; k < ids.length; k += 100) {
+    var part = ids.slice(k, k + 100), miss = part.filter(function(id){ return !inv[id]; });
+    if (miss.length) (await _corAttAll(function(){ return supabaseClient.from('kmi_ap_invoices').select(cols).in('id', miss).order('id'); })).forEach(function(i){ inv[i.id] = i; });
+    (await _corAttAll(function(){ return supabaseClient.from('kmi_ap_invoice_lines').select('invoice_id,job_no,cost_code,cost_class,amount').in('invoice_id', part).order('id'); }))
+      .forEach(function(l){ (lines[l.invoice_id] = lines[l.invoice_id] || []).push(l); });
+    (await _corAttAll(function(){ return supabaseClient.from(COR_ATT_TABLE).select('cor_id,ap_invoice_id').in('ap_invoice_id', part).order('id'); }))
+      .forEach(function(a){ (used[a.ap_invoice_id] = used[a.ap_invoice_id] || []).push(a.cor_id); });
+  }
+  function ymd(s) { var m = String(s || '').match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/); return m ? m[3] + ('0' + m[1]).slice(-2) + ('0' + m[2]).slice(-2) : String(s || '').replace(/-/g, ''); }
+  return ids.map(function(id){ return inv[id]; }).filter(function(i){ return i && !i.voided_at && i.status !== 'rejected'; }).map(function(i){
+    var ls = lines[i.id] || [], mine = ls.filter(function(l){ return String(l.job_no || '').trim() === st.job; }), codes = [];
+    mine.forEach(function(l){ var k2 = (l.cost_code || '\u2014') + ' / ' + (l.cost_class || '\u2014'); if (codes.indexOf(k2) === -1) codes.push(k2); });
+    var on = (used[i.id] || []), here = on.some(function(x){ return String(x) === String(st.corId); });
+    var other = on.filter(function(x){ return String(x) !== String(st.corId); }).map(function(x){ return (db.cors || []).find(function(c){ return String(c.id) === String(x); }); })
+      .filter(function(c){ return !c || (c.status !== 'Voided' && c.status !== 'Rejected'); }).map(function(c){ return c ? corExtractKmiSeq(c.corNumber) : '?'; });
+    return { id: i.id, vendor: i.vendor_name || '', no: i.invoice_no || '', date: i.invoice_date || '', at: ymd(i.invoice_date), codes: codes.join(', '),
+             amt: mine.length ? mine.reduce(function(s, l){ return s + (Number(l.amount) || 0); }, 0) : Number(i.total) || 0,
+             split: ls.length > mine.length && mine.length > 0, noPdf: !String(i.pdf_path || '').trim(), here: here, other: other };
+  }).sort(function(a, b){ return a.at < b.at ? 1 : a.at > b.at ? -1 : 0; });
+}
+
+function corAttApFilter(v) { if (_corAttPick) { _corAttPick.q = String(v || '').trim().toLowerCase(); _corAttApPaint(); } }
+function corAttApTick(id, on) { var st = _corAttPick; if (!st) return; if (on) st.sel[id] = true; else delete st.sel[id]; _corAttApBtn(); }
+function _corAttApBtn() {
+  var b = g('cor-ap-add'), n = Object.keys(_corAttPick.sel).length;
+  if (b) { b.disabled = !n; b.textContent = n ? 'Attach ' + n : 'Attach'; }
+}
+function _corAttApPaint() {
+  var st = _corAttPick, el = g('cor-ap-list'); if (!st || !st.rows || !el) return;
+  var rows = st.rows.filter(function(r){ return !st.q || (r.vendor + ' ' + r.no + ' ' + r.codes + ' ' + r.date).toLowerCase().indexOf(st.q) !== -1; });
+  if (!rows.length) { el.innerHTML = '<div style="padding:20px;text-align:center;color:#888;font-size:12px">' + (st.rows.length ? 'Nothing matches the filter.' : 'No AP invoices for this job that you can see.') + '</div>'; _corAttApBtn(); return; }
+  el.innerHTML = '<table style="width:100%;font-size:12px"><thead><tr style="background:#fafafa;font-size:11px;color:#888"><th style="width:30px"></th>' +
+    '<th style="padding:6px 8px;text-align:left">Vendor and invoice</th><th style="padding:6px 8px;text-align:left">Date</th><th style="padding:6px 8px;text-align:left">Code / class</th><th style="padding:6px 8px;text-align:right">On this job</th></tr></thead><tbody>' +
+    rows.map(function(r){
+      var off = r.noPdf || r.here, notes = [];
+      if (r.here) notes.push('<span style="color:#3B6D11">Already on this COR</span>');
+      else if (r.noPdf) notes.push('<span style="color:#888">No PDF in AP. Upload the file instead.</span>');
+      if (r.other.length) notes.push('<span style="color:#A32D2D">Already on COR ' + corEsc(r.other.join(', ')) + '</span>');
+      if (r.split) notes.push('<span style="color:#9A7A2E">Also bills other jobs, and the customer would see that</span>');
+      return '<tr><td style="padding:5px 8px"><input type="checkbox" value="' + corEsc(r.id) + '"' + (off ? ' disabled' : '') + (st.sel[r.id] ? ' checked' : '') + ' onchange="corAttApTick(this.value,this.checked)"></td>' +
+        '<td style="padding:5px 8px">' + corEsc(r.vendor || '(no vendor)') + ' <span style="color:#666">' + corEsc(r.no) + '</span>' + (notes.length ? '<div style="font-size:11px">' + notes.join(' &middot; ') + '</div>' : '') + '</td>' +
+        '<td style="padding:5px 8px;white-space:nowrap">' + corEsc(r.date) + '</td><td style="padding:5px 8px;font-family:monospace;font-size:11px">' + corEsc(r.codes) + '</td>' +
+        '<td style="padding:5px 8px;text-align:right;font-family:monospace">' + corFmtMoney(r.amt) + '</td></tr>';
+    }).join('') + '</tbody></table>';
+  _corAttApBtn();
+}
+
+async function corAttAddAp() {
+  var st = _corAttPick, c = _corCurrent();
+  if (!st || !c || String(c.id) !== String(st.corId) || _corAttBusy) return;
+  // oldest first, so the pages read in date order
+  var pick = st.rows.filter(function(r){ return st.sel[r.id]; }).reverse(), bad = [], btn = g('cor-ap-add');
+  if (!pick.length) return;
+  _corAttBusy = true; if (btn) btn.disabled = true;
+  try {
+    for (var i = 0; i < pick.length; i++) {
+      var r = pick[i], res = await supabaseClient.from(COR_ATT_TABLE).insert({
+        cor_id: c.id, ap_invoice_id: r.id, uploaded_by_name: _corAttMe(),
+        description: ((r.vendor || 'Invoice') + (r.no ? ', invoice ' + r.no : '') + (r.date ? ', ' + r.date : '')).slice(0, 300)
+      });
+      if (res.error && res.error.code !== '23505') bad.push((r.vendor + ' ' + r.no).trim() + ': ' + _corAttWhy(res.error)); else delete st.sel[r.id];
+    }
+  } finally { _corAttBusy = false; }
+  await corAttRender(c);
+  if (bad.length) { if (g('cor-ap-err')) g('cor-ap-err').textContent = 'Not attached:\n' + bad.join('\n'); _corAttApBtn(); return; }
+  closeModal();
+}
+
+// ── PDF ────────────────────────────────────────────────────────────────
+// Adds every attachment at the end. Returns what could not be read, as text.
+// If the list itself can't be read it throws: a COR must not go out looking complete.
+async function _corAttAppendAll(doc, c) {
+  if (!c || !c.id || _corAttOff(c) || !supabaseClient) return [];
+  var rows;
+  try { rows = await _corAttFetch(c.id); }
+  catch (e) {
+    if (_corAttMissingTable(e)) return [];
+    throw new Error('The list of invoices on this COR could not be read (' + ((e && e.message) || e) + '). Try again.');
+  }
+  var bad = [], as = { bandLabel: 'Change Order Request ' + (corExtractKmiSeq(c.corNumber) || '') };
+  for (var i = 0; i < rows.length; i++) {
+    // the page carries the caption only: no staff names or AP details for the customer
+    var row = rows[i], show = { description: row.description }, before = doc.internal.getNumberOfPages();
+    try {
+      var ab = await _corAttBytes(row);
+      if (_tmAttKind(row.content_type, row.file_name) === 'image') await _tmAttAppendImage(doc, ab, row.content_type, as, show, i + 1, rows.length);
+      else await _tmAttAppendPdf(doc, ab, as, show, i + 1, rows.length);
+    } catch (e) {
+      console.warn('[coratt] ' + row.id, e);
+      while (doc.internal.getNumberOfPages() > before) doc.deletePage(doc.internal.getNumberOfPages());   // no half invoice
+      _tmAttAppendPlaceholder(doc, as, show, i + 1, rows.length, 'the file could not be read');
+      bad.push(row.description + ': ' + ((e && e.message) || 'could not be read'));
+    }
+  }
+  return bad;
+}
+
+// Before a COR is marked sent by hand, which locks its attachments: what can't be read?
+async function _corAttUnreadable(c) {
+  if (!c || _corAttOff(c) || !supabaseClient) return [];
+  var bad = [], rows;
+  try { rows = await _corAttFetch(c.id); }
+  catch (e) { return _corAttMissingTable(e) ? [] : ['The list of invoices could not be read']; }
+  for (var i = 0; i < rows.length; i++) {
+    try { await _corAttBytes(rows[i]); } catch (e) { bad.push(rows[i].description + ': ' + ((e && e.message) || 'could not be read')); }
+  }
+  return bad;
 }
 
 // ── Send-for-signature: CC picker ──────────────────────────────────────
@@ -26109,6 +26549,10 @@ async function corFilingRender(c) {
   }
   var doc = await _corBuildFullPDF(c, p);
   if (!doc) throw new Error('The COR PDF could not be built.');
+  if (doc._corAttBad && doc._corAttBad.length) {   // CORATT1
+    if (!hasFull('edit-cor')) throw new Error(doc._corAttBad.length + ' attachment(s) could not be read');   // someone who can open them files it
+    showToast('The SharePoint copy of COR ' + (corExtractKmiSeq(c.corNumber) || '') + ' has a page in place of: ' + doc._corAttBad.join('; '), 'error');
+  }
   var path = 'cor-pdfs/' + c.id + '/' + Date.now() + '.pdf';
   var up = await supabaseClient.storage.from(PROJECT_FILES_BUCKET)
     .upload(path, doc.output('blob'), { contentType: 'application/pdf', upsert: false });
@@ -28893,6 +29337,7 @@ function initNewCor() {
     projectId:  prefillProjectIdNum
   });
   ncorRenderSections();
+  corAttRender(null);   // CORATT1
 
   _newCorPrefill = null;
 }
@@ -28978,6 +29423,7 @@ function viewCor(id) {
 
   renderCorStatusCard(c);
   _refreshCorActionButtons(c);
+  corAttRender(c);   // CORATT1
 }
 
 // ── Project-changed handler: refresh customer + attention dropdowns ───
@@ -29094,14 +29540,14 @@ async function saveCor() {
       ticketQty:   (r.ticketQty !== undefined && r.ticketQty !== null) ? Number(r.ticketQty) : null,
       qtyOverride: r.qtyOverride === true
     };
-  });
+  }).map(function(o, i){ return corMatCodingCopy(w.autoMaterialRows[i], o); });   // MATCLASS1
   var newManualMat = (w.manualMaterialRows || []).map(function(r){
-    return {
+    return corMatCodingCopy(r, {   // MATCLASS1
       description: r.description || '',
       quantity:    Number(r.quantity)  || 0,
       unit:        corMatUnitNorm(r.unit),  // MATUNIT1
       unitPrice:   Number(r.unitPrice) || 0
-    };
+    });
   });
   var newSubs = (w.subRows || []).map(function(r){
     return { name: r.name || '', total: Number(r.total) || 0 };
@@ -30077,7 +30523,7 @@ async function confirmSmartUploadCor() {
     return { classification: r.classification || '', hourType: corHourTypeOf(r), hours: Number(r.hours) || 0, rate: Number(r.rate) || 0 };
   });
   var newManualMat = (w.manualMaterialRows || []).map(function(r){
-    return { description: r.description || '', quantity: Number(r.quantity) || 0, unit: corMatUnitNorm(r.unit), unitPrice: Number(r.unitPrice) || 0 };  // MATUNIT1
+    return corMatCodingCopy(r, { description: r.description || '', quantity: Number(r.quantity) || 0, unit: corMatUnitNorm(r.unit), unitPrice: Number(r.unitPrice) || 0 });  // MATUNIT1, MATCLASS1
   });
   var newSubs = (w.subRows || []).map(function(r){
     return { name: r.name || '', total: Number(r.total) || 0 };
@@ -30326,6 +30772,7 @@ async function downloadCorPDF() {
     var seqOnly = corExtractKmiSeq(c.corNumber) || c.corNumber || c.id;
     var fname = 'COR_' + seqOnly + (formType === 'Hunzinger' ? '_Hunzinger' : '') + '.pdf';
     doc.save(fname);
+    if (doc._corAttBad && doc._corAttBad.length) alert('The PDF was downloaded, but these attachments could not be read. Each has a page that says so.\n\n\u2022 ' + doc._corAttBad.join('\n\u2022 '));   // CORATT1
   } catch (e) {
     console.error('COR PDF download failed:', e);
     alert('Could not build the PDF: ' + (e.message || e));
@@ -31737,6 +32184,7 @@ async function _corBuildFullPDF(c, p) {
     }
   }
 
+  doc._corAttBad = await _corAttAppendAll(doc, c);   // CORATT1
   return doc;
 }
 
@@ -31744,6 +32192,9 @@ async function _corBuildFullPDF(c, p) {
 // payload (no leading 'data:application/pdf;base64,' prefix).
 async function _corPdfBase64(c, p) {
   var doc = await _corBuildFullPDF(c, p);
+  if (doc._corAttBad && doc._corAttBad.length) {   // CORATT1: never email a COR with a hole in its backup
+    throw new Error('nothing was sent, because an attachment could not be read. ' + doc._corAttBad.join('; ') + '. Remove it or upload the file again, then send.');
+  }
   var dataUri = doc.output('datauristring');
   var commaIdx = dataUri.indexOf(',');
   return (commaIdx > 0) ? dataUri.substring(commaIdx + 1) : '';
@@ -31985,6 +32436,8 @@ async function confirmMarkCorAsSent() {
   closeModal();
   var c = _corCurrent();
   if (!c) return;
+  var _attBad = await _corAttUnreadable(c);   // CORATT1
+  if (_attBad.length && !confirm('These attachments can not be read:\n\n\u2022 ' + _attBad.join('\n\u2022 ') + '\n\nOnce the COR is marked as sent its attachments are locked. Go on anyway?')) return;
   if (!confirm('Mark this COR as sent?\n\nYou\'re confirming you\'ve delivered it to the customer outside the CRM. The status will move from Draft to Pending.')) return;
 
   var nowIso = new Date().toISOString();
@@ -33048,7 +33501,7 @@ function ncorRebuildAutoMaterialRows() {
                Math.abs((Number(prior.quantity) || 0) - agg.quantity) > 0.001) {
       override = true; qty = Number(prior.quantity) || 0;
     }
-    return {
+    return corMatCodingCopy(prior, {   // MATCLASS1: a code picked on the row survives re-rollup
       description: desc,
       quantity: qty,
       unit: unit,
@@ -33058,7 +33511,7 @@ function ncorRebuildAutoMaterialRows() {
       source: 'auto',
       ticketQty: corRound2(agg.quantity),
       qtyOverride: override
-    };
+    });
   });
   w.autoMaterialRows = newAuto;
 }
@@ -33078,6 +33531,58 @@ function corMatUnitSelectHtml(cur, onchangeJs) {
       return '<option value="' + corEsc(u) + '"' + (u === v ? ' selected' : '') + '>' + corEsc(u) + '</option>';
     }).join('') +
   '</select>';
+}
+
+// MATCLASS1: where a COR material goes in Foundation.
+//   1. a code or class picked on the row itself
+//   2. the project material list row it was added from ("+ From list"), so
+//      rewording the row on the COR no longer loses its code
+//   3. the project material list row with the same description
+//   4. the project's default material code
+// Class is 2 unless the list or the row says otherwise.
+function corMatCodingCopy(from, to) {
+  if (from) ['materialListId', 'costCode', 'costClass'].forEach(function(k){ if (from[k]) to[k] = String(from[k]); });
+  return to;
+}
+function corMatCodingLookup(project) {
+  var byId = {}, byDesc = {};
+  ((project && project.materialList) || []).forEach(function(m){
+    var key = String(m.description || '').trim().toLowerCase();
+    if (!String(m.costCode || '').trim()) return;
+    if (m.id) byId[String(m.id)] = m;
+    if (key) byDesc[key] = m;   // last one wins, as before
+  });
+  return { byId: byId, byDesc: byDesc, dflt: (project && project.coDefaultMaterialCostCode) || '4000' };
+}
+// { code, cls, from: 'row' | 'list' | 'default' }. ignoreRow = what it would be without its own picks.
+function corMatCoding(r, look, ignoreRow) {
+  var m = (r.materialListId && look.byId[String(r.materialListId)]) || look.byDesc[String(r.description || '').trim().toLowerCase()] || null;
+  var code = m ? String(m.costCode).trim() : look.dflt, cls = (m && String(m.costClass || '').trim()) || '2', from = m ? 'list' : 'default';
+  if (!ignoreRow && r.costCode)  { if (String(r.costCode) !== code) cls = '2'; code = String(r.costCode); from = 'row'; }
+  if (!ignoreRow && r.costClass) cls = String(r.costClass);
+  return { code: code, cls: cls, from: from };
+}
+function ncorMatCodingCell(r, look, canEdit, call) {
+  var now = corMatCoding(r, look);
+  if (!canEdit) return '<span style="font-family:monospace;font-size:11px">' + corEsc(now.code + ' / ' + now.cls) + '</span>';
+  var base = corMatCoding(r, look, true);
+  var codes = (db.costCodes || []).filter(function(c){ return c.isBudgetable && c.active !== false; })
+    .sort(function(a,b){ return String(a.code).localeCompare(String(b.code)); });
+  if (r.costCode && !codes.some(function(c){ return String(c.code) === String(r.costCode); })) codes.unshift({ code: String(r.costCode) });
+  var st = 'font-size:11px;padding:3px 2px;', warn = now.from === 'default' && Math.abs((Number(r.quantity) || 0) * (Number(r.unitPrice) || 0)) > 0.005;
+  var clsBase = r.costCode && String(r.costCode) !== base.code ? '2' : base.cls;
+  return '<div style="display:flex;gap:4px">' +
+    '<select onchange="' + call('costCode') + '" style="width:112px;' + st + (warn ? 'border-color:#C8A84B;background:#FFF8E1' : '') + '" title="' +
+      (warn ? 'Not on the project material list, so it goes to the default material code. Pick a code here if that is not right.' : 'Foundation cost code') + '">' +
+      '<option value="">' + corEsc(base.code + (base.from === 'list' ? ' (list)' : ' (default)')) + '</option>' +
+      codes.map(function(c){
+        return '<option value="' + corEsc(c.code) + '"' + (String(r.costCode || '') === String(c.code) ? ' selected' : '') + '>' + corEsc(c.code + (c.description ? ' \u2014 ' + c.description : '')) + '</option>';
+      }).join('') + '</select>' +
+    '<select onchange="' + call('costClass') + '" style="width:62px;' + st + '" title="Foundation cost class">' +
+      '<option value="">' + corEsc(clsBase) + '</option>' +
+      _matClassList().map(function(c){
+        return '<option value="' + corEsc(c.classNo) + '"' + (String(r.costClass || '') === String(c.classNo) ? ' selected' : '') + '>' + corEsc(c.classNo + (c.description ? ' \u2014 ' + c.description : '')) + '</option>';
+      }).join('') + '</select></div>';
 }
 
 function ncorRenderMaterialsSection() {
@@ -33102,10 +33607,14 @@ function ncorRenderMaterialsSection() {
     return;
   }
 
+  var matLook = corMatCodingLookup(db.projects.find(function(x){ return String(x.id) === String(w.projectId); }));   // MATCLASS1
   var rowsHtml = allRows.map(function(r, idx){
     var isAuto = r.source === 'auto';
     var autoIdx = idx;
     var manualIdx = idx - autoRows.length;
+    var codeCell = ncorMatCodingCell(r, matLook, canEdit, function(fld){   // MATCLASS1
+      return isAuto ? 'ncorUpdateAutoMat(' + autoIdx + ",'" + fld + "',this.value)" : 'ncorUpdateManualMat(' + manualIdx + ",'" + fld + "',this.value)";
+    });
     var srcBadge = isAuto
       ? '<span style="font-size:10px;color:#888" title="From rolled-up tickets: ' + corEsc((r.sourceTickets || []).join(', ')) + '">auto</span>'
       : '<span style="font-size:10px;color:#3B6D11;font-weight:600">manual</span>';
@@ -33136,6 +33645,7 @@ function ncorRenderMaterialsSection() {
     return '<tr>' +
       '<td style="padding:5px 8px;width:50px">' + srcBadge + '</td>' +
       '<td style="padding:5px 8px">' + descCell + '</td>' +
+      '<td style="padding:5px 8px;width:190px">' + codeCell + '</td>' +
       '<td style="padding:5px 8px;text-align:right">' + qtyCell + '</td>' +
       '<td style="padding:5px 8px;text-align:center">' + unitCell + '</td>' +
       '<td style="padding:5px 8px;text-align:right">' + priceCell + '</td>' +
@@ -33154,6 +33664,7 @@ function ncorRenderMaterialsSection() {
     '<table style="width:100%;font-size:12px"><thead><tr style="border-bottom:0.5px solid #eee;color:#888;font-size:11px;text-transform:uppercase;letter-spacing:.5px">' +
       '<th style="text-align:left;padding:6px 8px">Source</th>' +
       '<th style="text-align:left;padding:6px 8px">Description</th>' +
+      '<th style="text-align:left;padding:6px 8px" title="Where this row goes in Foundation. Not shown to the customer.">Code / class</th>' +   // MATCLASS1
       '<th style="text-align:right;padding:6px 8px">Quantity</th>' +
       '<th style="text-align:center;padding:6px 8px">Unit</th>' +
       '<th style="text-align:right;padding:6px 8px">Unit price</th>' +
@@ -33161,12 +33672,12 @@ function ncorRenderMaterialsSection() {
       '<th style="padding:6px 8px"></th>' +
     '</tr></thead><tbody>' + rowsHtml +
     '<tr style="border-top:1px solid #ccc;background:#FAF8F0">' +
-      '<td colspan="5" style="padding:6px 8px;text-align:right;text-transform:uppercase;font-size:11px;letter-spacing:.5px;color:#666;font-weight:700">Total material cost</td>' +
+      '<td colspan="6" style="padding:6px 8px;text-align:right;text-transform:uppercase;font-size:11px;letter-spacing:.5px;color:#666;font-weight:700">Total material cost</td>' +
       '<td style="padding:6px 8px;text-align:right;font-family:monospace;font-weight:700">' + corFmtMoney(subtotal) + '</td>' +
       '<td></td>' +
     '</tr>' +
     '<tr style="background:#FAF8F0">' +
-      '<td colspan="5" style="padding:6px 8px;text-align:right;color:#666;font-size:11px">Overhead &amp; Profit (' + markupPct + '%)</td>' +
+      '<td colspan="6" style="padding:6px 8px;text-align:right;color:#666;font-size:11px">Overhead &amp; Profit (' + markupPct + '%)</td>' +
       '<td style="padding:6px 8px;text-align:right;font-family:monospace">' + corFmtMoney(markup) + '</td>' +
       '<td></td>' +
     '</tr></tbody></table>';
@@ -33181,6 +33692,7 @@ function ncorAddMaterialRow() {
 function ncorUpdateManualMat(idx, field, value) {
   var r = (_ncorWorking.manualMaterialRows || [])[idx]; if (!r) return;
   if (field === 'description') r.description = value;
+  else if (field === 'costCode' || field === 'costClass') r[field] = value;   // MATCLASS1
   else if (field === 'unit') r.unit = corMatUnitNorm(value);  // MATUNIT1
   else if (field === 'quantity' || field === 'unitPrice') r[field] = Number(value) || 0;
   ncorRenderSections();
@@ -33191,6 +33703,7 @@ function ncorUpdateAutoMat(idx, field, value) {
   if (field === 'quantity') { r.quantity = Number(value) || 0; r.qtyOverride = true; }  // MATQTY1: survives re-rollup
   else if (field === 'unitPrice') r.unitPrice = Number(value) || 0;
   else if (field === 'unit') r.unit = corMatUnitNorm(value);  // MATUNIT1 (survives re-rollup)
+  else if (field === 'costCode' || field === 'costClass') r[field] = value;   // MATCLASS1
   ncorRenderSections();
 }
 
@@ -33270,7 +33783,8 @@ function ncorAddSelectedMatList() {
       description: m.description || '',
       quantity: 1,
       unit: corMatUnitNorm(m.unit),  // MATUNIT1
-      unitPrice: Number(m.unitCost) || 0
+      unitPrice: Number(m.unitCost) || 0,
+      materialListId: m.id || ''   // MATCLASS1: keeps the list row's code when the wording changes
     });
   });
   closeModal();
@@ -35463,7 +35977,7 @@ function closeModal()    { g('overlay').classList.remove('show'); g('modal-body'
 //   - Labor    → 1 row at project.coDefaultLaborCostCode, class 1
 //   - Material → 1 row per matched cost code (via p.materialList lookup);
 //                unmatched rows fall back to coDefaultMaterialCostCode.
-//                All rows class 2.
+//                Class 2 unless the list or the COR row says otherwise (MATCLASS1).
 //   - Subs     → 1 row per matched cost code (via latest budget class-3
 //                line lookup by name); unmatched rows fall back to
 //                coDefaultSubCostCode. All rows class 3.
@@ -35560,7 +36074,6 @@ function corBuildFoundationDetailRows(cor, project) {
   if (!cor || !project) return { rows: rows, unmappedMaterials: unmappedMaterials, unmappedSubs: unmappedSubs, unmappedEquipment: unmappedEquipment };
 
   var laborCc = project.coDefaultLaborCostCode    || '4000';
-  var matCc   = project.coDefaultMaterialCostCode || '4000';
   var subCc   = project.coDefaultSubCostCode      || '4000';
 
   // ── LABOR — single row, class 1 ──────────────────────────────────────
@@ -35573,16 +36086,9 @@ function corBuildFoundationDetailRows(cor, project) {
     rows.push([laborCc, '1', totalLabor]);
   }
 
-  // ── MATERIALS — aggregate by cost code via materialList lookup, class 2 ─
-  var matList = (project.materialList || []);
-  // description (lowercase, trimmed) → costCode lookup
-  var descToCode = {};
-  matList.forEach(function(m){
-    var key = String(m.description || '').trim().toLowerCase();
-    if (key && m.costCode) descToCode[key] = String(m.costCode).trim();
-  });
-
-  var materialBuckets = {}; // costCode → cost
+  // ── MATERIALS — one row per cost code and class (MATCLASS1), see corMatCoding ─
+  var matLook = corMatCodingLookup(project);
+  var materialBuckets = {}; // costCode|costClass → { code, cls, amt }
   var allMatRows = (cor.autoMaterialRows || []).concat(cor.manualMaterialRows || []);
   allMatRows.forEach(function(r){
     var qty   = Number(r.quantity)  || 0;
@@ -35590,24 +36096,25 @@ function corBuildFoundationDetailRows(cor, project) {
     var amt   = qty * price;
     if (Math.abs(amt) <= 0.005) return;
     var desc = String(r.description || '').trim();
-    var key = desc.toLowerCase();
-    var code = descToCode[key];
-    if (!code) {
+    var cd = corMatCoding(r, matLook);
+    if (cd.from === 'default') {
       // Unmapped — falls back to project material default. Track it for
       // the warning panel so the user can decide whether to fix data first.
-      code = matCc;
       unmappedMaterials.push({ description: desc || '(no description)', cost: amt });
     }
-    materialBuckets[code] = (materialBuckets[code] || 0) + amt;
+    var bk = cd.code + '|' + cd.cls;
+    if (!materialBuckets[bk]) materialBuckets[bk] = { code: cd.code, cls: cd.cls, amt: 0 };
+    materialBuckets[bk].amt += amt;
   });
 
-  // Emit material rows sorted by cost code
-  Object.keys(materialBuckets).sort(function(a,b){
-    var an = parseInt(a, 10), bn = parseInt(b, 10);
+  // Emit material rows sorted by cost code, then class. The 4th cell marks a
+  // material for the cost distribution, whatever its class; exports use three.
+  Object.keys(materialBuckets).map(function(k){ return materialBuckets[k]; }).sort(function(a,b){
+    var an = parseInt(a.code, 10), bn = parseInt(b.code, 10);
     if (!isNaN(an) && !isNaN(bn) && an !== bn) return an - bn;
-    return String(a).localeCompare(String(b));
-  }).forEach(function(code){
-    rows.push([code, '2', materialBuckets[code]]);
+    return a.code.localeCompare(b.code) || Number(a.cls) - Number(b.cls);
+  }).forEach(function(b){
+    rows.push([b.code, b.cls, b.amt, 'material']);
   });
 
   // ── SUBS — aggregate by cost code via budget class-3 line lookup, class 3 ─
@@ -35715,7 +36222,7 @@ function corValidateForFoundationExport(cor, project) {
         return m.description + ' ($' + bgFmtMoney(m.cost) + ')';
       }).join('; ');
       var more = built.unmappedMaterials.length > 5 ? ' and ' + (built.unmappedMaterials.length - 5) + ' more' : '';
-      warnings.push('Some material rows have no match in the project material list and will fall back to the default material cost code (' + (project.coDefaultMaterialCostCode || '—') + '): ' + sample + more + '. Add these to the project material list with the correct cost code if you want them split out separately.');
+      warnings.push('Some material rows have no match in the project material list and will fall back to the default material cost code (' + (project.coDefaultMaterialCostCode || '—') + '): ' + sample + more + '. Pick a cost code on the COR row, or add these to the project material list with the correct cost code, if you want them split out separately.');
     }
     if (built.unmappedSubs && built.unmappedSubs.length) {
       var subSample = built.unmappedSubs.slice(0, 5).map(function(s){
@@ -35791,7 +36298,15 @@ function corBuildFoundationHeaderRow(cor, project) {
 function corBuildFoundationDetailCsvRows(cor, project) {
   var seq = corExtractKmiSeq(cor.corNumber);
   var built = corBuildFoundationDetailRows(cor, project);
-  return built.rows.map(function(r){
+  // MATCLASS1: a material in an equipment class can land on the same code and
+  // class as the equipment split. One line then, in cents, so the header still ties.
+  var lines = [];
+  built.rows.forEach(function(r){
+    var hit = lines.find(function(x){ return x[0] === r[0] && x[1] === r[1] && x[1] !== '2' && (x[3] === 'material' || r[3] === 'material'); });
+    if (hit) hit[2] = parseFloat(Number(hit[2]).toFixed(2)) + parseFloat(Number(r[2]).toFixed(2));
+    else lines.push(r.slice());
+  });
+  return lines.map(function(r){
     // r = [costCode, costClass, cost]
     return [
       project.number || '',                          // Job No
@@ -35892,7 +36407,7 @@ function corBuildDistributionRows(cor, project) {
   (built.rows || []).forEach(function(r){
     var code = r[0], cls = r[1], amt = Number(r[2]) || 0;
     if (Math.abs(amt) <= 0.005) return;
-    out.push({ bucket: _corBucketForClass(cls), cost_code: String(code || ''),
+    out.push({ bucket: r[3] || _corBucketForClass(cls), cost_code: String(code || ''),   // MATCLASS1
                cost_class: String(cls || ''), amount: Math.round(amt * 100) / 100, source: 'derived' });
   });
 
@@ -71335,7 +71850,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-30-PROPNUM1';   // PROPNUM1: a proposal gets its number from the server when it is saved, and a bid takes the total of its own proposal only, was 2026-12-29-PAGEFIX6
+var KMI_BUILD = '2026-12-30-CORADD1';   // CORADD1: cost class on materials and COR materials, was 2026-12-30-PROPNUM1
 
 var _kmiSessionId = (function(){
   try {
