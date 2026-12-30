@@ -5199,6 +5199,11 @@ function _kuJudge(k, base, added, mine, srv) {
 // before that (put back, or typed while the first load was running) is checked.
 function _kuKeep(e, id, p, n, srv) {
   var k = e.k, tag = k + '|' + id;
+  if (k === 'proposals' && srv && (_rowHash[k] || {})[id] === undefined && (String(p.opportunityId) !== String(srv.opportunity_id) || (p.created && srv.created && p.created !== srv.created))) {
+    _pnLater.push(Object.assign({}, p, { id: pnKey() }));   // PROPNUM1: both stay, ours gets a number of its own
+    if (_ku.tries[tag]) { delete _ku.tries[tag]; _ku.back--; }
+    return false;
+  }
   if (!_ku.pulled[k]) {
     var h = (_rowHash[k] || {})[id], mine = e.m(p);
     var v = _kuJudge(k, h ? (_ku.json.get(h) || null) : null, h === undefined, mine, srv || null);
@@ -5227,6 +5232,10 @@ function _kuCore() {
   if (!_currentUser) return;
   var uid = String(_currentUser.id);
   _ku.ready = _ku.full = true; _ku.check = false;
+  if (_pnLater.length) {   // PROPNUM1
+    _pnLater.forEach(function(p){ db.proposals.push(p); var o = getOpp(p.opportunityId), l = o && getProp(o.proposalId); if (o && (!l || String(l.opportunityId) !== String(o.id))) o.proposalId = p.id; });
+    _ku.back += _pnLater.length; _pnLater = []; saveDB();
+  }
   if (_ku.owner !== uid) _kuClaim(uid);
   _kuAfterPull();
   // The page may have opened on the copy: show the server's tickets, CORs and bids.
@@ -7707,34 +7716,158 @@ function getCust(id) { return db.customers.find(function(c){ return c.id === id;
 function getOpp(id)  { return db.opportunities.find(function(o){ return o.id === id; }); }
 function getProp(id) { return db.proposals.find(function(p){ return p.id === id; }); }
 
-// -- SEQUENTIAL ID GENERATION -----------------------------------------------
-// Earlier versions derived new record IDs from array length (list.length + 1).
-// That re-issues a number the moment the array shrinks -- most commonly via a
-// cascade delete in deleteOpp() -- producing a duplicate ID. Duplicate
-// proposal IDs are especially destructive: getProp() resolves by first match,
-// so an opportunity renders a different opportunity's proposal, and the
-// Supabase upsert batch aborts with "ON CONFLICT DO UPDATE command cannot
-// affect row a second time", silently blocking every proposal save from that
-// point forward.
+// -- PROPOSAL NUMBERS (PROPNUM1) --------------------------------------------
+// The server gives a proposal its number when it is first saved, so no two
+// people can get the same one. It used to be worked out here, from the
+// proposals this browser had loaded. When a colleague had made one since, both
+// got the same number and the later save replaced the earlier proposal.
 //
-// nextSeqId derives from the highest sequence number already issued for the
-// given prefix+year, then steps past anything still taken. Deleted numbers are
-// never reclaimed, which is the correct behavior for a document ID.
-function nextSeqId(list, prefix, year) {
-  var pre   = prefix + '-' + (year || new Date().getFullYear()) + '-';
-  var taken = {};
-  var max   = 0;
-  (list || []).forEach(function(r) {
-    var rid = String((r && r.id) || '');
-    if (!rid) return;
-    taken[rid] = true;
-    if (rid.indexOf(pre) !== 0) return;
-    var n = parseInt(rid.slice(pre.length), 10);
-    if (!isNaN(n) && n > max) max = n;
+// Until the server answers, a new proposal has a temporary id (KMI-NEW-...).
+// The server is asked with that id, and asking again gives the same number, so
+// a lost answer or a closed page never makes a second one. A proposal is never
+// sent under its temporary id.
+var _pnRun = null, _pnWhy = '', _pnSaving = false, _pnSeen = {}, _pnGone = {}, _pnLater = [];
+function pnTemp(id)  { return /^KMI-NEW-/.test(String(id || '')); }
+function pnKey()     { return 'KMI-NEW-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10); }
+function pnLabel(id) { return pnTemp(id) ? 'Number pending' : id; }
+function pnTotal(p)  { return (p.costs || []).reduce(function(s, r){ return s + r.qty * r.rate; }, 0); }
+function _pnNap(ms)  { return new Promise(function(ok){ setTimeout(function(){ ok(null); }, ms); }); }
+
+// A bid's own proposals, newest first.
+function _pnAll(oppId) {
+  return (db.proposals || []).filter(function(p){ return String(p.opportunityId) === String(oppId); })
+    .sort(function(a, b){ return String(b.created || '').localeCompare(String(a.created || '')) || String(b.id).localeCompare(String(a.id)); });
+}
+// The proposal a bid shows and takes its total from: the linked one, and only
+// if it was made for this bid. Otherwise the newest one that was.
+function pnOwn(o) {
+  if (!o) return null;
+  var p = o.proposalId ? getProp(o.proposalId) : null;
+  if (p && (!p.opportunityId || String(p.opportunityId) === String(o.id))) return p;
+  return _pnAll(o.id)[0] || null;
+}
+// The bid names a proposal this page hasn't loaded: a colleague made it since.
+function pnMissing(o) {
+  return !!(o && o.proposalId && !pnTemp(o.proposalId) && !_pnGone[o.proposalId] && !getProp(o.proposalId) && !pnOwn(o));
+}
+
+// Gets every new proposal its number. Resolves to true when none is waiting.
+function pnSettle(ms) {
+  if (!_pnRun) _pnRun = _pnSettle().then(function(r){ _pnRun = null; return r; }, function(){ _pnRun = null; return false; });
+  return Promise.race([_pnRun, _pnNap(ms || 8000)]).then(function(r){ return r === true; });
+}
+async function _pnSettle() {
+  var ids = (db.proposals || []).filter(function(p){ return pnTemp(p.id); }).map(function(p){ return p.id; }), all = true;
+  if (!ids.length) return true;
+  if (!supabaseClient || !_currentUser || navigator.onLine === false) { _pnWhy = 'no connection'; return false; }
+  for (var i = 0; i < ids.length; i++) {
+    var p = getProp(ids[i]), r = null;
+    if (!p) continue;
+    try { r = await Promise.race([supabaseClient.rpc('kmi_take_proposal_number', { p_opportunity_id: String(p.opportunityId || ''), p_client_key: ids[i] }), _pnNap(8000)]); }
+    catch (e) { r = { error: e }; }
+    if (r && !r.error && /^KMI-\d{4}-\d+[A-Z]*$/.test(String(r.data || ''))) _pnRename(ids[i], r.data);
+    else { all = false; _pnWhy = (r && r.error && r.error.message) || 'no answer'; }
+  }
+  return all;
+}
+function _pnRename(tmp, id) {
+  var p = getProp(tmp); if (!p) return;
+  var o = getOpp(p.opportunityId);
+  if (getProp(id)) {   // it reached the server before this page was closed: that copy is it
+    db.proposals = db.proposals.filter(function(x){ return x !== p; });
+  } else {
+    p.id = id;
+    db.activity.unshift({ text: id + ' proposal created for ' + p.opportunityId + (p.copiedFromProposalId ? ' (copied from ' + pnLabel(p.copiedFromProposalId) + ')' : ''), type: 'draft', time: 'Just now' });
+  }
+  db.proposals.forEach(function(x){ if (x.copiedFromProposalId === tmp) x.copiedFromProposalId = id; });
+  if (o) {
+    var l = o.proposalId ? getProp(o.proposalId) : null;
+    if (o.proposalId === tmp || !o.proposalId || (l && String(l.opportunityId) !== String(o.id))) o.proposalId = id;
+  }
+  if (_editProposalId === tmp) { _editProposalId = id; var el = g('np-pid-display'); if (el) el.textContent = id; }
+  if (_npCopiedFrom === tmp) _npCopiedFrom = id;
+  setTimeout(function(){ if (o) _pnShow(o.id); }, 0);
+}
+function _pnShow(oppId) {
+  var pg = document.querySelector('.pg.active');
+  if (pg && pg.id === 'pg-opp-detail' && String(currentOppId) === String(oppId)) renderOppDetail(oppId);
+}
+
+// Loads this bid's proposals from the server. Resolves to the rows, or null if
+// it couldn't. Holds the sync lock, as every load does, so it can't cross a save.
+async function pnRefresh(oppId, wait, ms) {
+  if (!supabaseClient || !_currentUser || navigator.onLine === false) return null;
+  for (var till = Date.now() + (wait || 10000); _syncing && Date.now() < till;) await _pnNap(100);
+  if (_syncing || !_rowHash.proposals) return null;
+  _syncing = true;
+  try {
+    var r = await Promise.race([supabaseClient.from('kmi_proposals').select('*').eq('opportunity_id', String(oppId)), _pnNap(ms || 8000)]);
+    if (!r || r.error || !Array.isArray(r.data)) return null;
+    // Deleted by someone since: goes here too, unless it was changed here.
+    var e = SYNC_TABLES().filter(function(x){ return x.k === 'proposals'; })[0], base = _rowHash.proposals, clean = !_tblDirty('proposals');
+    var gone = _pnAll(oppId).filter(function(p){
+      return !r.data.some(function(x){ return String(x.id) === String(p.id); }) && base[p.id] === _rowHash64(JSON.stringify(e.m(p)));
+    });
+    if (gone.length) {
+      db.proposals = db.proposals.filter(function(p){ return gone.indexOf(p) < 0; });
+      gone.forEach(function(p){ delete base[p.id]; });
+      if (clean) _tblHash.proposals = _tblSnapshot('proposals');
+    }
+    _dpMerge({ k: 'proposals', from: fromSBProposal }, r.data);
+    return r.data;
+  } catch (x) { return null; }
+  finally { _syncing = false; _kmiRequeuePush(); }
+}
+
+// Called after a bid is drawn. Looks at the server first when what this page
+// has doesn't add up, and only then lets the bid take its proposal's total. An
+// older copy of a proposal used to put the old total back.
+function pnCheck(oppId) {
+  var o = getOpp(oppId); if (!o) return;
+  var p = pnOwn(o), t = p ? pnTotal(p) : null;
+  if (p && pnTemp(p.id)) return;
+  if (!pnMissing(o) && (!p || (p.id === o.proposalId && o.finalBidAmount === t))) return;
+  var key = [o.proposalId, p && p.id, t, o.finalBidAmount].join('|'), was = _pnSeen[oppId];
+  if (was && was.key === key && Date.now() - was.at < 30000) return;
+  _pnSeen[oppId] = { key: key, at: Date.now() };
+  pnRefresh(oppId).then(function(rows){
+    o = getOpp(oppId); if (!rows || !o) return;
+    if (o.proposalId && !pnTemp(o.proposalId) && !rows.some(function(x){ return String(x.id) === String(o.proposalId); })) _pnGone[o.proposalId] = true;
+    p = pnOwn(o);
+    if (p && o.finalBidAmount !== pnTotal(p) && canAccess('edit-opportunity') === 'full') { o.finalBidAmount = pnTotal(p); saveDB(); }
+    _pnShow(oppId);
   });
-  var n = max + 1;
-  while (taken[pre + String(n).padStart(3,'0')]) n++;
-  return pre + String(n).padStart(3,'0');
+}
+function _pnMissingHtml(o) {
+  var off = !supabaseClient || navigator.onLine === false;
+  return '<div class="card" style="font-size:13px;color:#666">This bid has proposal <strong style="color:var(--kmi)">' + _cpEsc(o.proposalId) + '</strong>. ' +
+    (off ? 'It shows here once KMI.Build can reach the server.' : 'Loading it\u2026') + '</div>';
+}
+// More than one proposal was made for this bid: the others, with a way to pick.
+function _pnOthersHtml(o, prop) {
+  var l = _pnAll(o.id).filter(function(p){ return p !== prop; });
+  if (!l.length) return '';
+  return '<div style="background:#FAF7EC;border:1px solid #E8DFBF;border-radius:7px;padding:9px 12px;margin-bottom:14px;font-size:12px;color:#555">' +
+    '<div style="font-weight:600;margin-bottom:4px">Also saved for this bid</div>' +
+    l.map(function(p){
+      return '<div style="display:flex;gap:10px;align-items:center;padding:3px 0"><span><strong>' + _cpEsc(pnLabel(p.id)) + '</strong> \u00b7 ' + fmtC(pnTotal(p)) + (p.created ? ' \u00b7 ' + _cpEsc(p.created) : '') + '</span>' +
+        (canAccess('edit-proposal') === 'full' ? '<button class="btn btn-sm" data-pn="' + _cpEsc(p.id) + '" onclick="pnUse(this.getAttribute(\'data-pn\'))">Use this one</button>' : '') + '</div>';
+    }).join('') + '</div>';
+}
+function pnUse(id) {
+  if (!requireFull('edit-proposal', 'choose the proposal')) return;
+  var p = getProp(id), o = p ? getOpp(p.opportunityId) : null; if (!o) return;
+  o.proposalId = p.id; o.finalBidAmount = pnTotal(p);
+  saveDB(); renderOppDetail(o.id);
+}
+// A customer never gets a PDF without its number. Runs then() once it has one.
+function _pnNumbered(id, then) {
+  if (!pnTemp(id)) return then(id);
+  var p = getProp(id);
+  pnSettle(8000).then(function(){
+    if (p && !pnTemp(p.id)) { saveDB(); then(p.id); }
+    else alert('This proposal doesn\u2019t have its number yet.\n\nIt gets one as soon as KMI.Build reaches the server. Please try again then.');
+  });
 }
 
 // Returns the sorted list of IDs appearing more than once in a collection.
@@ -36543,13 +36676,14 @@ function renderOppList(f) {
   g('opp-tbody').innerHTML = f.map(function(o){
     var c    = getCust(o.customerId);
     var dec  = o.decision || 'pending';
-    var prop = o.proposalId ? getProp(o.proposalId) : null;
+    var prop = pnOwn(o);   // PROPNUM1
     var usr    = o.estimatorId ? getUser(o.estimatorId) : null;
     var estCell  = usr ? usr.firstName + ' ' + usr.lastName : '<span style="color:#aaa;font-size:12px">\u2014</span>';
     var pmRec    = o.pmId ? db.pms.find(function(pm){ return pm.id === o.pmId; }) : null;
     var pmCell   = pmRec ? pmRec.firstName + ' ' + pmRec.lastName : '<span style="color:#aaa;font-size:12px">\u2014</span>';
     var propCell = '<span style="color:#aaa;font-size:12px">\u2014</span>';
-    if (dec === 'bidding' && !prop) propCell = '<button class="btn btn-sm btn-p" onclick="openNewProposal(\'' + o.id + '\')">Create proposal</button>';
+    if (pnMissing(o)) propCell = '<a href="#" onclick="openOppDetail(\'' + o.id + '\');return false" style="color:var(--kmi);font-size:12px">' + _cpEsc(o.proposalId) + '</a>';   // PROPNUM1
+    else if (dec === 'bidding' && !prop) propCell = '<button class="btn btn-sm btn-p" onclick="openNewProposal(\'' + o.id + '\')">Create proposal</button>';
     if (prop) propCell = propBadge(prop.status) + '&nbsp;<button class="btn btn-sm btn-pdf" onclick="dlPDF(\'' + prop.id + '\')">&#x2193; PDF</button>';
     return '<tr>' +
       '<td style="font-weight:600;color:var(--kmi);cursor:pointer" onclick="openOppDetail(\'' + o.id + '\')">' + o.id + '</td>' +
@@ -36849,14 +36983,10 @@ function renderOppDetail(id) {
 
   // ── Final bid amount section ──────────────────────────────────────────────
   var finalSec = g('od-final-bid-section');
-  var prop = o.proposalId ? getProp(o.proposalId) : null;
+  var prop = pnOwn(o), _pnMiss = pnMissing(o);
+  setTimeout(function(){ pnCheck(id); }, 0);   // PROPNUM1: the total is stored there, from this bid's own proposal only
   if (prop) {
-    // Auto-populate from proposal total
-    var propTotal = prop.costs.reduce(function(s,r){ return s + r.qty * r.rate; }, 0);
-    if (o.finalBidAmount !== propTotal) {
-      o.finalBidAmount = propTotal;
-      saveDB();
-    }
+    var propTotal = pnTotal(prop);
     finalSec.innerHTML =
       '<div class="card" style="border-left:3px solid var(--kmi)">' +
         '<div class="ch"><span class="ct">Final bid amount</span>' +
@@ -36866,6 +36996,8 @@ function renderOppDetail(id) {
           '<div style="font-size:12px;color:#888">Calculated from ' + prop.costs.length + ' cost item' + (prop.costs.length===1?'':'s') + '</div>' +
         '</div>' +
       '</div>';
+  } else if (_pnMiss) {
+    finalSec.innerHTML = '';   // PROPNUM1
   } else {
     // Manual input
     var currentVal = (o.finalBidAmount !== null && o.finalBidAmount !== undefined) ? o.finalBidAmount : '';
@@ -36888,8 +37020,8 @@ function renderOppDetail(id) {
 
   var sec = g('od-prop-section');
   if (dec === 'bidding') {
-    var prop = o.proposalId ? getProp(o.proposalId) : null;
-    if (!prop) {
+    if (_pnMiss) sec.innerHTML = _pnMissingHtml(o);   // PROPNUM1
+    else if (!prop) {
       sec.innerHTML = '<div class="card" style="border:2px dashed #C4C9DF;text-align:center;padding:36px">' +
         '<div style="font-size:15px;font-weight:600;color:var(--kmi);margin-bottom:8px">No proposal created yet</div>' +
         '<div style="font-size:13px;color:#888;margin-bottom:20px">You have decided to bid \u2014 create a proposal for this opportunity</div>' +
@@ -36906,7 +37038,7 @@ function renderOppDetail(id) {
       var ei  = db.exclusions.filter(function(x){ return prop.exc && prop.exc.indexOf(x.id) > -1; });
       var tot = prop.costs.reduce(function(s,r){ return s + r.qty * r.rate; }, 0);
       sec.innerHTML = '<div class="card">' +
-        '<div class="ch"><span class="ct">Proposal \u2014 ' + prop.id + '</span>' +
+        '<div class="ch"><span class="ct">Proposal \u2014 ' + pnLabel(prop.id) + '</span>' +
         '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' + propBadge(prop.status) +
         _cpChipHtml(prop) +
         '<button class="btn btn-sm" onclick="chgPropStatus(\'' + prop.id + '\')">Change status</button>' +
@@ -36915,6 +37047,7 @@ function renderOppDetail(id) {
         emailPMButtonHtml(prop.id, o.id) +
         '<button class="btn btn-sm btn-nobid" onclick="deleteProposal(\'' + prop.id + '\')" title="Delete this proposal — cannot be undone">\u00d7 Delete</button>' +
         '</div></div>' +
+        _pnOthersHtml(o, prop) +   // PROPNUM1
         (function(){
           var allInc = ii.concat(pi).map(function(x){ return '<div class="cd inc">'+x.text+'</div>'; });
           // customIncs entries are {group, text} objects since the trade-tagged
@@ -38093,7 +38226,7 @@ function deleteOpp(id) {
   _ogEnsureStyles();
   var prop = o.proposalId || ((db.proposals || []).find(function(p){ return String(p.opportunityId) === String(id); }) || {}).id;
   var proj = (db.projects || []).find(function(p){ return String(p.opportunityId) === String(id); });
-  if (prop) { _ogDeleteBlocked(id, 'It has proposal <b>' + _biEsc(prop) + '</b>. Deleting it would orphan that proposal.'); return; }
+  if (prop) { _ogDeleteBlocked(id, 'It has proposal <b>' + _biEsc(pnLabel(prop)) + '</b>. Deleting it would orphan that proposal.'); return; }
   if (proj) { _ogDeleteBlocked(id, 'It is linked to project <b>' + _biEsc(((proj.number || '') + ' ' + (proj.name || '')).trim()) + '</b>.'); return; }
   var invN = (db.bidInvites || []).filter(function(v){ return String(v.opportunityId) === String(id); }).length;
   var mailN = (db.bidInbox || []).filter(function(r){ return String(r.resolvedOpportunityId) === String(id); }).length;
@@ -38244,7 +38377,7 @@ function _cpRowHtml(cand, showScore){
   return '<div class="src-row' + (String(_cpSrcId) === String(p.id) ? ' sel' : '') +
            '" data-cp-id="' + _cpEsc(p.id) + '" onclick="cpSelectSource(this.getAttribute(\'data-cp-id\'))">' +
     '<div style="min-width:0">' +
-      '<div class="nm">' + _cpEsc(p.id) + ' \u2014 ' + _cpEsc(p.project || '(untitled)') +
+      '<div class="nm">' + _cpEsc(pnLabel(p.id)) + ' \u2014 ' + _cpEsc(p.project || '(untitled)') +
         (showScore ? ' <span class="matchpct">' + Math.round(cand.score * 100) + '% match</span>' : '') +
       '</div>' +
       '<div class="meta">' + (meta.join(' \u00b7 ') || '&nbsp;') + '</div>' +
@@ -38440,16 +38573,14 @@ function _cpChipHtml(prop){
 // written to db until npSave() runs -- the seed only pre-fills the inputs.
 function openNewProposal(oppId, seed) {
   var o = getOpp(oppId); if (!o) return;
+  if (pnMissing(o)) { openOppDetail(oppId); return; }   // PROPNUM1: it has one
   _npOppId = oppId; _npIdx = 0; _editProposalId = null;
   var src   = (seed && seed.srcId) ? getProp(seed.srcId) : null;
   var scope = (seed && seed.scope) || {};
   _npCopiedFrom       = src ? src.id : null;
   _npCopiedScopeLabel = src ? _cpScopeLabel(scope) : '';
   var c   = getCust(o.customerId);
-  // Preview only -- the binding ID is re-derived in saveProposal(). See nextSeqId().
-  var pid = nextSeqId(db.proposals, 'KMI');
-  g('np-pid-display').textContent    = pid;
-  g('np-pid-display').dataset.pid    = pid;
+  g('np-pid-display').textContent    = 'The number is given when you save';   // PROPNUM1
   g('np-project').value              = o.project || '';
   g('np-cust-ro').value              = c.name;
   g('np-type-ro').value              = Array.isArray(o.types) ? o.types.join(', ') : (o.type || '');
@@ -38515,8 +38646,7 @@ function editProposal(propId) {
   var c   = getCust(o.customerId);
 
   // Header shows the existing proposal ID, not a new one
-  g('np-pid-display').textContent = prop.id;
-  g('np-pid-display').dataset.pid = prop.id;
+  g('np-pid-display').textContent = pnLabel(prop.id);   // PROPNUM1
   g('np-project').value           = prop.project || '';
   g('np-cust-ro').value            = c ? c.name : '';
   g('np-type-ro').value            = Array.isArray(o.types) ? o.types.join(', ') : (o.type || '');
@@ -38587,7 +38717,7 @@ async function deleteProposal(propId) {
   }
 
   var projName = (o && o.project) || prop.project || '';
-  if (!confirm('Delete proposal ' + prop.id + ' for ' + (projName || 'this opportunity') + '?\n\n' +
+  if (!confirm('Delete proposal ' + (pnTemp(prop.id) ? '' : prop.id + ' ') + 'for ' + (projName || 'this opportunity') + '?\n\n' +
                'This cannot be undone. The opportunity will remain and you can create a new proposal for it.')) return;
 
   // Local removal first so the UI reflects the change immediately.
@@ -38598,9 +38728,12 @@ async function deleteProposal(propId) {
   // upsert-only — without this, the deleted proposal would resurrect on the
   // next cloud pull from this or any other device. Best-effort: if the cloud
   // delete fails we keep the local change but alert the user.
-  if (supabaseClient) {
+  if (supabaseClient && !pnTemp(propId)) {
     try {
-      var r = await supabaseClient.from('kmi_proposals').delete().eq('id', propId);
+      // PROPNUM1: only this bid's, whoever holds that number on the server
+      var _pnDel = supabaseClient.from('kmi_proposals').delete().eq('id', propId);
+      if (prop.opportunityId) _pnDel = _pnDel.eq('opportunity_id', prop.opportunityId);
+      var r = await _pnDel;
       if (r && r.error) {
         console.error('Supabase delete error:', r.error);
         alert('Proposal removed locally, but the cloud delete failed:\n' +
@@ -38619,7 +38752,7 @@ async function deleteProposal(propId) {
   // Activity log entry, mirroring the "Project ... created" pattern used elsewhere.
   if (Array.isArray(db.activity)) {
     db.activity.unshift({
-      text: 'Proposal ' + propId + ' deleted' + (projName ? (' (' + projName + ')') : ''),
+      text: 'Proposal ' + (pnTemp(propId) ? 'without a number' : propId) + ' deleted' + (projName ? (' (' + projName + ')') : ''),
       type: 'lost',
       time: 'Just now'
     });
@@ -38678,6 +38811,7 @@ function emailPMButtonHtml(propId, oppId) {
 }
 
 function openProposalEmailModal(propId) {
+  if (pnTemp(propId)) return _pnNumbered(propId, openProposalEmailModal);   // PROPNUM1
   var prop = db.proposals.find(function(p){ return p.id === propId; });
   if (!prop) { alert('Proposal not found.'); return; }
   var o = getOpp(prop.opportunityId);
@@ -38958,7 +39092,8 @@ function _npAddSideRow(kind, desc, amount, carried) {
     '<button onclick="npRemRow(\'' + rid + '\')" style="background:none;border:none;cursor:pointer;color:#E24B4A;font-size:18px;line-height:1;padding:0">&#215;</button>';
   g(cfg.cont).appendChild(row);
 }
-function npSave() {
+async function npSave() {
+  if (_pnSaving) return;   // PROPNUM1
   var project = (g('np-project').value || '').trim();
   if (!project) { alert('Please enter a project name.'); return; }
   var o   = getOpp(_npOppId); if (!o) return;
@@ -39000,33 +39135,41 @@ function npSave() {
     db.activity.unshift({text: prop.id + ' proposal updated', type: prop.status || 'draft', time: 'Just now'});
     // copiedFromProposalId is deliberately NOT touched here -- write-once.
     var editedId = _editProposalId;
+    o.finalBidAmount = total;   // PROPNUM1
+    if (!getProp(o.proposalId) || String(getProp(o.proposalId).opportunityId) !== String(o.id)) o.proposalId = editedId;
     _editProposalId = null;
     _npCopiedFrom = null; _npCopiedScopeLabel = '';
     saveDB(); openOppDetail(_npOppId);
     return;
   }
 
-  // CREATE new proposal
-  // The ID rendered on the form when the page opened is a preview. Re-derive it
-  // here so two tabs, or two users, that opened the create form against the same
-  // proposal count cannot land on the same number.
-  var pid = nextSeqId(db.proposals, 'KMI');
-  var pidEl = g('np-pid-display');
-  if (pidEl) { pidEl.textContent = pid; pidEl.dataset.pid = pid; }
-  if (db.proposals.some(function(p){ return String(p.id) === String(pid); })) {
-    alert('Could not generate a unique proposal ID (' + pid + ' is already in use).\n\nNothing was saved. Please report this before retrying.');
-    return;
-  }
+  // CREATE new proposal (PROPNUM1). It is kept in this browser first, under a
+  // temporary id, then the server gives it its number. Without a connection it
+  // waits here and gets the number when it is sent.
   // opportunityId is the CURRENT opportunity, never the source proposal's --
   // getting that wrong produces the crossed link _warnIdIntegrity() reports.
-  db.proposals.push({id:pid, opportunityId:_npOppId, project:project, customerId:o.customerId, value:Math.round(total), status:'draft', created:new Date().toISOString().slice(0,10), type:o.type||'', inc:incs, pc:[], exc:excs, customIncs:customIncs, customExcs:customExcs, costs:costs, alternateCosts:alternateCosts, veCosts:veCosts, copiedFromProposalId:(_npCopiedFrom || null)});
-  o.proposalId = pid;
-  db.activity.unshift({
-    text: pid + ' proposal created for ' + o.id + (_npCopiedFrom ? ' (copied from ' + _npCopiedFrom + ')' : ''),
-    type: 'draft', time: 'Just now'
-  });
+  var oppId = _npOppId, np = {id:pnKey(), opportunityId:oppId, project:project, customerId:o.customerId, value:Math.round(total), status:'draft', created:new Date().toISOString().slice(0,10), type:o.type||'', inc:incs, pc:[], exc:excs, customIncs:customIncs, customExcs:customExcs, costs:costs, alternateCosts:alternateCosts, veCosts:veCosts, copiedFromProposalId:(_npCopiedFrom || null)};
+  db.proposals.push(np);
+  o.proposalId = np.id; o.finalBidAmount = total;
   _npCopiedFrom = null; _npCopiedScopeLabel = '';
-  saveDB(); openOppDetail(_npOppId);
+  var btn = g('np-save-btn');
+  _pnSaving = true; btn.disabled = true; btn.textContent = 'Saving\u2026';
+  var rows = null;
+  try {
+    _kuJournal();
+    if (await pnSettle(6000)) rows = await pnRefresh(oppId, 2000, 4000);
+  } catch (e) { console.warn('[proposal] ', e); }
+  _pnSaving = false; btn.disabled = false; btn.textContent = 'Create proposal';
+  // A colleague made one for this bid in the meantime. Theirs stays the bid's
+  // proposal, this one is listed under it.
+  var other = (rows || []).filter(function(x){ return String(x.id) !== String(np.id) && getProp(x.id); })[0];
+  o = getOpp(oppId);
+  if (other && o) { o.proposalId = other.id; o.finalBidAmount = pnTotal(getProp(other.id)); }
+  saveDB();
+  var pg = document.querySelector('.pg.active');
+  if (pg && pg.id === 'pg-new-proposal' && String(_npOppId) === String(oppId) && !_editProposalId) openOppDetail(oppId);
+  if (other) showToast('Someone else just made proposal ' + other.id + ' for this bid. Yours is saved too, as ' + pnLabel(np.id) + '. To use yours, press "Use this one" on the bid.', 'info');
+  else if (pnTemp(np.id)) showToast('Saved in this browser. The proposal gets its number once KMI.Build reaches the server.', 'info');
 }
 function saveFinalBid(oppId) {
   var o = getOpp(oppId || currentOppId); if (!o) return;
@@ -39042,7 +39185,7 @@ function chgPropStatus(id) {
   var p = db.proposals.find(function(x){ return x.id === id; }); if (!p) return;
   var ss = ['draft','sent','review','negotiation','won','lost'];
   var ll = {draft:'Draft',sent:'Sent',review:'Under review',negotiation:'Negotiation',won:'Won',lost:'Lost'};
-  showModal('<button class="xbtn" onclick="closeModal()">&#215;</button><div class="mt">Update proposal status</div><div class="msb">' + p.id + '</div>' +
+  showModal('<button class="xbtn" onclick="closeModal()">&#215;</button><div class="mt">Update proposal status</div><div class="msb">' + pnLabel(p.id) + '</div>' +
     '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">' +
     ss.map(function(s){ return '<button class="btn' + (p.status===s?' btn-p':'') + '" style="padding:12px" onclick="setPropStatus(\'' + id + '\',\'' + s + '\')">' + ll[s] + '</button>'; }).join('') +
     '</div><div class="mf"><button class="btn" onclick="closeModal()">Cancel</button></div>');
@@ -66738,6 +66881,7 @@ function buildProposalPDF(id) {
 
 // Thin wrapper preserving the original download behavior.
 function dlPDF(id) {
+  if (pnTemp(id)) return _pnNumbered(id, dlPDF);   // PROPNUM1
   var built = buildProposalPDF(id);
   if (!built || !built.doc) return;
   built.doc.save(built.prop.id + '_Proposal.pdf');
@@ -66973,19 +67117,19 @@ function scopePromoteToProposal(idx) {
     alert('Mark this item as Incl or Excl first, then promote it to the proposal.');
     return;
   }
-  if (!o.proposalId) { alert('No proposal is linked to this opportunity yet. Create a proposal first, then promote scope items.'); return; }
-  var prop = getProp(o.proposalId);
+  if (!o.proposalId && !pnOwn(o)) { alert('No proposal is linked to this opportunity yet. Create a proposal first, then promote scope items.'); return; }
+  var prop = pnOwn(o);   // PROPNUM1
   if (!prop) { alert('The linked proposal could not be found.'); return; }
   if (item.inc) {
     if (!Array.isArray(prop.customIncs)) prop.customIncs = [];
     prop.customIncs.push(item.text);
     saveDB();
-    alert('Added to proposal ' + prop.id + ' as a custom inclusion.');
+    alert('Added to proposal ' + (pnTemp(prop.id) ? '' : prop.id + ' ') + 'as a custom inclusion.');
   } else {
     if (!Array.isArray(prop.customExcs)) prop.customExcs = [];
     prop.customExcs.push(item.text);
     saveDB();
-    alert('Added to proposal ' + prop.id + ' as a custom exclusion.');
+    alert('Added to proposal ' + (pnTemp(prop.id) ? '' : prop.id + ' ') + 'as a custom exclusion.');
   }
 }
 
@@ -71191,7 +71335,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-29-PAGEFIX6';   // PAGEFIX6: six road map fixes (bid-proposal links saved, AP invoices tied to jobs, rental dates checked, statements as PDF, unique log IDs, look-ahead check mark), was 2026-12-29-TMPROD1
+var KMI_BUILD = '2026-12-30-PROPNUM1';   // PROPNUM1: a proposal gets its number from the server when it is saved, and a bid takes the total of its own proposal only, was 2026-12-29-PAGEFIX6
 
 var _kmiSessionId = (function(){
   try {
@@ -72016,7 +72160,7 @@ function toSBOpp(r) {
     estimator_id:r.estimatorId||null, pm_id:r.pmId||null,
     address:r.address||'', city:r.city||'', state:r.state||'', zip:r.zip||'',
     notes:r.notes||'', decision:r.decision||'pending',
-    no_reason:r.noReason||'', proposal_id:r.proposalId||null,
+    no_reason:r.noReason||'', proposal_id:(pnTemp(r.proposalId) ? null : r.proposalId)||null,   // PROPNUM1: sent once it has its number
     final_bid_amount:(r.finalBidAmount !== undefined ? r.finalBidAmount : null),
     outcome_status:r.outcomeStatus||null,
     scope_items:r.scopeItems||[],
@@ -74342,6 +74486,7 @@ async function pushToSupabase() {
   setSyncStatus('syncing', 'Syncing\u2026');
   try {
     var errs = [];
+    await pnSettle(8000);   // PROPNUM1: new proposals get their number first
 
     // RD1 — one registry loop replaces the 41 hand-written blocks. Duplicate-
     // ID detection now covers every table (was opportunities/proposals only):
@@ -74362,6 +74507,12 @@ async function pushToSupabase() {
       try { _d = _rowDiff(_e); }
       catch (mx) { errs.push(_e.lbl + ': ' + ((mx && mx.message) || mx)); continue; }
       var _payload = (_rdMode === 'live') ? _d.send : _d.full;
+      if (_e.k === 'proposals' && _payload.some(function(x){ return pnTemp(x.id); })) {   // PROPNUM1: still waiting for a number, stays unsent
+        _payload = _payload.filter(function(x){ return !pnTemp(x.id); });
+        Object.keys(_d.hashes).forEach(function(x){ if (pnTemp(x)) delete _d.hashes[x]; });
+        _tSnap = null; delete _tblHash.proposals;
+        errs.push('proposals: a new proposal is waiting for its number (' + _pnWhy + ')');
+      }
       var _st = { k: _e.k, total: _d.total, changed: _d.changed, sent: _payload.length,
                   unhashable: _d.unhashable, nobase: _d.nobase, ok: true };
       var _vgRej = null;   // VG1
