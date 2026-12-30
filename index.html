@@ -63820,6 +63820,13 @@ function prodMergeSelected() {
 
   var mergedId = 'pl_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
 
+  // MERGEHRS1: open days first take in what an earlier combine left behind. Days
+  // in an approved week are locked, so they stay as they are and are read by
+  // their old ids.
+  (db.prodWeekly || []).forEach(function(r){
+    if (String(r.projectId) === String(p.id) && r.entries && !_prodDayLocked(p.id, r.weekEnding)) r.entries = _prodFoldEntries(p, r);
+  });
+
   // Snapshot members (incl. their current actuals) for un-merge.
   var members = picked.map(function(l){
     var snap = JSON.parse(JSON.stringify(l));
@@ -63871,7 +63878,7 @@ function prodMergeSelected() {
   members.forEach(function(snap){
     (snap.actualsSnapshot || []).forEach(function(rec){
       var row = (db.prodWeekly || []).find(function(r){ return String(r.id) === String(rec.rowId); });
-      if (!row) return;
+      if (!row || _prodDayLocked(p.id, row.weekEnding)) return;   // MERGEHRS1
       row.entries = row.entries || {};
       var t = row.entries[mergedId] || (row.entries[mergedId] = { u: 0, f: 0, m: 0, p: 0, l: 0 });
       t.u = _prodNum(t.u) + _prodNum(rec.e.u);
@@ -63908,15 +63915,24 @@ function prodUnmergeLine(lineId) {
   // Warn if production was logged against the merged line — un-merge restores
   // the members' earlier actuals and drops anything logged on the merged line.
   var hasLive = (db.prodWeekly || []).some(function(r){ return String(r.projectId) === String(p.id) && r.entries && r.entries[ml.id]; });
-  if (hasLive && !confirm('Un-merging restores the original lines and the actuals they had before merging. Any production logged against the merged line will be removed. Continue?')) return;
+  // MERGEHRS1: hours an approved week holds on the merged line can't be moved back.
+  var lockedHrs = 0;
+  (db.prodWeekly || []).forEach(function(r){
+    var e = (String(r.projectId) === String(p.id) && r.entries) ? r.entries[ml.id] : null;
+    if (e && _prodDayLocked(p.id, r.weekEnding)) lockedHrs += (Number(e.f)||0) + (Number(e.m)||0) + (Number(e.p)||0) + (Number(e.l)||0);
+  });
+  if (hasLive && !confirm('Un-merging restores the original lines and the actuals they had before merging. Any production logged against the merged line will be removed.' +
+    (lockedHrs ? ' That includes ' + lockedHrs.toLocaleString() + ' hours in approved weeks, which will drop off this job\u2019s reports.' : '') + ' Continue?')) return;
 
   // Drop the merged line's actuals, then restore each member's snapshot.
-  (db.prodWeekly || []).forEach(function(r){ if (r.entries) delete r.entries[ml.id]; });
+  var held = {};   // MERGEHRS1: a day that was cleared since the merge stays cleared
+  (db.prodWeekly || []).forEach(function(r){ if (r.entries) { held[r.id] = !!r.entries[ml.id]; delete r.entries[ml.id]; } });
   ml.mergedFrom.forEach(function(snap){
     (snap.actualsSnapshot || []).forEach(function(rec){
       var row = (db.prodWeekly || []).find(function(r){ return String(r.id) === String(rec.rowId); });
       if (!row) return;
       row.entries = row.entries || {};
+      if (!held[row.id] && !row.entries[snap.id]) return;   // MERGEHRS1
       row.entries[snap.id] = JSON.parse(JSON.stringify(rec.e));
     });
   });
@@ -63954,6 +63970,101 @@ async function prodSaveEstimate() {
 // per project+week in db.prodWeekly / kmi_prod_weekly. JTD units roll up
 // across weeks. Wage/dollars are not part of data entry.
 // ════════════════════════════════════════════════════════════════════
+// ═══ HOURS UNDER LINES THAT WERE COMBINED LATER (MERGEHRS1) ═════════════
+// Combining estimate lines moves their logged days onto the combined line, but
+// a day in an approved week is locked: its hours and units stay under the old
+// line's id. So do days saved from a phone that still had the old estimate
+// open. Every reader of logged days goes through _prodLineEntry(), which counts
+// them on the line that took the old one in. Nothing stored changes.
+// One exception: a day that was entered again on the newer lines, after the
+// lines were combined. Its old entries are the same work a second time, so they
+// are left out, and the Tracking screen says so.
+function _prodLineMadeAt(id) {
+  var m = /^pl_(\d{12,14})(_|$)/.exec(String(id || ''));
+  return m ? Number(m[1]) : 0;
+}
+// { old: { oldId: { to: current line id, at: when it was combined } }, known: {} }
+// or null when this estimate has no combined lines.
+function _prodMergeIndex(p) {
+  var lines = (p && p.prodEstimate && Array.isArray(p.prodEstimate.lines)) ? p.prodEstimate.lines : [];
+  if (!lines.some(function(l){ return l && Array.isArray(l.mergedFrom) && l.mergedFrom.length; })) return null;
+  var ix = { old: {}, known: {} }, live = {};
+  lines.forEach(function(l){ if (l) { live[l.id] = true; ix.known[l.id] = true; } });
+  function walk(l, to) {
+    var at = _prodLineMadeAt(l.id);
+    (Array.isArray(l.mergedFrom) ? l.mergedFrom : []).forEach(function(m){
+      if (!m || m.id == null) return;
+      ix.known[m.id] = true;
+      if (!live[m.id] && !ix.old[m.id]) ix.old[m.id] = { to: to, at: at };
+      walk(m, to);
+    });
+  }
+  lines.forEach(function(l){ if (l) walk(l, l.id); });
+  return ix;
+}
+// Was this day saved again after the lines were combined, with an entry on a
+// line made then or later? Then its entries under the old ids are repeats.
+function _prodDayReentered(r, at, ix) {
+  if (!at || !(Date.parse(r.updatedAt || '') > at)) return false;
+  return Object.keys(r.entries || {}).some(function(k){ return ix.known[k] && _prodLineMadeAt(k) >= at; });
+}
+function _prodAddEntry(t, e) {
+  ['u','f','m','p','l'].forEach(function(k){
+    var v = Number(e && e[k]) || 0;
+    if (v) t[k] = (Number(t[k]) || 0) + v;
+  });
+  return t;
+}
+// The old ids counted on one line, or null (nearly every line). Get it once,
+// then hand it to _prodLineEntry() for each day.
+function _prodOldIds(projectId, lineId) {
+  var p = getProj(projectId), ix = _prodMergeIndex(p); if (!ix) return null;
+  var ids = Object.keys(ix.old).filter(function(id){ return String(ix.old[id].to) === String(lineId); });
+  return ids.length ? { ids: ids, ix: ix } : null;
+}
+// What one day holds for one line, old ids included. Read only.
+function _prodLineEntry(r, lineId, old) {
+  var es = r && r.entries; if (!es) return null;
+  var e = es[lineId] || null, sum = null;
+  if (old) old.ids.forEach(function(id){
+    if (!es[id] || _prodDayReentered(r, old.ix.old[id].at, old.ix)) return;
+    _prodAddEntry(sum || (sum = Object.assign({ u:'', f:'', m:'', p:'', l:'' }, e || {})), es[id]);
+  });
+  return sum || e;
+}
+// A copy of a day's entries with the old ids moved onto the current lines, for
+// the entry screens: the day shows what it holds, and saving it keeps it there.
+function _prodFoldEntries(p, r) {
+  var es = JSON.parse(JSON.stringify((r && r.entries) || {})), ix = _prodMergeIndex(p);
+  if (!ix) return es;
+  Object.keys(ix.old).forEach(function(id){
+    var o = ix.old[id];
+    if (!es[id] || _prodDayReentered(r, o.at, ix)) return;
+    _prodAddEntry(es[o.to] || (es[o.to] = { u:'', f:'', m:'', p:'', l:'' }), es[id]);
+    delete es[id];
+  });
+  return es;
+}
+// Hours and units left out because their day was entered again, through asOf.
+function _prodReenteredNote(p, asOf) {
+  var ix = _prodMergeIndex(p), hrs = 0, units = 0, days = [];
+  if (ix) (db.prodWeekly || []).forEach(function(r){
+    var d = String(r.weekEnding || ''), h = 0, u = 0;
+    if (String(r.projectId) !== String(p.id) || (asOf && d > asOf)) return;
+    Object.keys(r.entries || {}).forEach(function(id){
+      if (!ix.old[id] || !_prodDayReentered(r, ix.old[id].at, ix)) return;
+      var e = _prodAddEntry({}, r.entries[id]);
+      h += (e.f||0) + (e.m||0) + (e.p||0) + (e.l||0); u += e.u||0;
+    });
+    if (h || u) { hrs += h; units += u; days.push(d); }
+  });
+  if (!days.length) return '';
+  days.sort();
+  return 'Not counted: ' + hrs.toLocaleString() + ' hrs' + (units ? ' and ' + units.toLocaleString() + ' units' : '') + ' on ' +
+    (days.length === 1 ? _prodWeekLabel(days[0]) : days.length + ' days, ' + _prodWeekLabel(days[0]) + ' to ' + _prodWeekLabel(days[days.length - 1])) + '. They were logged on lines that were combined, and ' +
+    (days.length === 1 ? 'that day was' : 'those days were') + ' entered again on the new lines.';
+}
+
 var _prodWeekEnding = null;   // 'YYYY-MM-DD' currently-shown week
 var _prodWeekModel = null;    // { weekEnding, entries:{ lineId:{u,f,m,l} } }
 function _prodDateStr(d) {
@@ -63977,11 +64088,11 @@ function _prodWeekStoredRow(projectId, weekEnding) {
   }) || null;
 }
 function _prodJtdUnitsLive(projectId, lineId, exceptWeek, liveUnits) {
-  var sum = 0;
+  var sum = 0, old = _prodOldIds(projectId, lineId);   // MERGEHRS1
   (db.prodWeekly || []).forEach(function(r){
     if (String(r.projectId) !== String(projectId)) return;
     if (String(r.weekEnding || '') >= String(exceptWeek)) return;   // JTDTOT2: through selected day only
-    var e = r.entries && r.entries[lineId];
+    var e = _prodLineEntry(r, lineId, old);
     if (e) sum += (Number(e.u) || 0);
   });
   return sum + (Number(liveUnits) || 0);
@@ -63998,7 +64109,7 @@ function renderProdWeeklyView() {
   }
   if (!_prodWeekEnding) _prodWeekEnding = _prodDefaultWeekEnding();
   var stored = _prodWeekStoredRow(p.id, _prodWeekEnding);
-  _prodWeekModel = { weekEnding: _prodWeekEnding, entries: stored ? JSON.parse(JSON.stringify(stored.entries || {})) : {} };
+  _prodWeekModel = { weekEnding: _prodWeekEnding, entries: stored ? _prodFoldEntries(p, stored) : {} };   // MERGEHRS1
   // A day inside an approved week is read-only. The database enforces this
   // too, but silently \u2014 trg_kmi_prod_weekly_lock skips the write rather than
   // raising, so that one locked row cannot abort the whole bulk upsert. That
@@ -64086,11 +64197,11 @@ function _prodWkRowHtml(l) {
 // JTDTOT1: JTD units + craft hours for one line through the selected day -
 // saved days before it, plus the live (unsaved) entry for the day itself.
 function _prodJtdLineLive(projectId, lineId, exceptDay, live) {
-  var o = { u:0, f:0, m:0, p:0, l:0 };
+  var o = { u:0, f:0, m:0, p:0, l:0 }, old = _prodOldIds(projectId, lineId);   // MERGEHRS1
   (db.prodWeekly || []).forEach(function(r){
     if (String(r.projectId) !== String(projectId)) return;
     if (String(r.weekEnding || '') >= String(exceptDay)) return;
-    var e = r.entries && r.entries[lineId]; if (!e) return;
+    var e = _prodLineEntry(r, lineId, old); if (!e) return;
     o.u += Number(e.u)||0; o.f += Number(e.f)||0; o.m += Number(e.m)||0; o.p += Number(e.p)||0; o.l += Number(e.l)||0;
   });
   live = live || {};
@@ -64294,10 +64405,11 @@ async function prodWkRunUpload() {
 // Omitted, it behaves exactly as before: everything ever entered.
 function _prodJtdForLine(projectId, lineId, asOf) {
   var o = { units:0, f:0, m:0, p:0, l:0 };   // PCC1
+  var old = _prodOldIds(projectId, lineId);   // MERGEHRS1
   (db.prodWeekly || []).forEach(function(r){
     if (String(r.projectId) !== String(projectId)) return;
     if (asOf && String(r.weekEnding || '') > asOf) return;
-    var e = r.entries && r.entries[lineId]; if (!e) return;
+    var e = _prodLineEntry(r, lineId, old); if (!e) return;
     o.units += Number(e.u)||0; o.f += Number(e.f)||0; o.m += Number(e.m)||0; o.p += Number(e.p)||0; o.l += Number(e.l)||0;
   });
   return o;
@@ -64318,12 +64430,12 @@ function _prodRecentUnitsForLine(projectId, lineId, weekStart) {   // TRKWEEK1: 
   // Sun–Sat calendar week. Strict window — no fallback to older weeks,
   // so a line with no entries last week reads 0.
   var range = weekStart ? { start:weekStart, end:_prodAddDays(weekStart, 6) } : _prodPrevWeekRange();   // TRKWEEK1
-  var total = 0;
+  var total = 0, old = _prodOldIds(projectId, lineId);   // MERGEHRS1
   (db.prodWeekly || []).forEach(function(r){
     if (String(r.projectId) !== String(projectId)) return;
     var d = String(r.weekEnding || '');
     if (d < range.start || d > range.end) return;
-    var e = r.entries && r.entries[lineId]; if (!e) return;
+    var e = _prodLineEntry(r, lineId, old); if (!e) return;
     total += Number(e.u) || 0;
   });
   return total;
@@ -64384,12 +64496,12 @@ function _prodWeekCompute(p, weekStart) {
   });
   notes.sort(function(a,b){ return a.day < b.day ? -1 : (a.day > b.day ? 1 : 0); });
   (est.lines || []).forEach(function(l){
-    var w = { units:0, f:0, m:0, p:0, l:0 };
+    var w = { units:0, f:0, m:0, p:0, l:0 }, old = _prodOldIds(p.id, l.id);   // MERGEHRS1
     (db.prodWeekly || []).forEach(function(r){
       if (String(r.projectId) !== String(p.id)) return;
       var dd = String(r.weekEnding || '');
       if (dd < weekStart || dd > weekEnd) return;
-      var e = r.entries && r.entries[l.id]; if (!e) return;
+      var e = _prodLineEntry(r, l.id, old); if (!e) return;
       var u = Number(e.u)||0, ef = Number(e.f)||0, em = Number(e.m)||0, ep = Number(e.p)||0, el = Number(e.l)||0;
       if (u || ef || em || ep || el) days[dd] = true;
       w.units += u; w.f += ef; w.m += em; w.p += ep; w.l += el;
@@ -65976,6 +66088,8 @@ function renderProdTrackingView() {
   // change figures compare against the Saturday before.
   var ws = _prodTrackWeekFor(p), asOf = _prodAddDays(ws, 6), asOfPrev = _prodAddDays(ws, -1);
   var C = _prodTrackingCompute(p, asOf);
+  var reNote = _prodReenteredNote(p, asOf);   // MERGEHRS1
+  if (reNote) reNote = '<div style="font-size:12px;color:#6B6350;margin:-4px 0 14px 2px">' + _prodEsc(reNote) + '</div>';
   var Cp = _prodTrackingCompute(p, asOfPrev);
   var GOOD = '#1F7A4D', BAD = '#A32D2D', FLAT = '#888';
   function _trkCell(txt, col){ return '<td style="text-align:right;font-size:12px;font-weight:600;color:' + col + '">' + txt + '</td>'; }
@@ -66122,7 +66236,7 @@ function renderProdTrackingView() {
     'Overall % complete is labor-weighted across categories, with General labor distributed by direct-labor share. ' +
     'Everything shown is job-to-date through the selected week; \u25b2/\u25bc figures compare it with job-to-date one week earlier (green = better).</div>';   // TRKWEEK1
 
-  host.innerHTML = _prodTrackWeekBarHtml(p, ws) +   // TRKWEEK1
+  host.innerHTML = _prodTrackWeekBarHtml(p, ws) + reNote +   // TRKWEEK1
     _prodRateHintHtml(p) + _prodWeekBandHtml(p, ws) + metrics + prodTable + fieldTable + tmTable + catTable + footnote;   // PRODRATES1
 }
 
@@ -66452,7 +66566,7 @@ function renderMobileWeekly() {
   var stored = _prodWeekStoredRow(p.id, _mobWeekEnding);
   _mobWeekModel = {
     weekEnding: _mobWeekEnding,
-    entries: stored ? JSON.parse(JSON.stringify(stored.entries || {})) : {},
+    entries: stored ? _prodFoldEntries(p, stored) : {},   // MERGEHRS1
     custom:  stored ? JSON.parse(JSON.stringify(stored.custom || [])) : [],
     note:    stored ? (stored.note || '') : ''
   };
@@ -71850,7 +71964,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-30-CORADD1';   // CORADD1: cost class on materials and COR materials, was 2026-12-30-PROPNUM1
+var KMI_BUILD = '2026-12-30-MERGEHRS1';   // MERGEHRS1: hours and units logged on estimate lines that were combined later count on the combined line, was 2026-12-30-CORADD1
 
 var _kmiSessionId = (function(){
   try {
