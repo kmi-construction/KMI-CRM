@@ -5220,6 +5220,12 @@ function _kuKeep(e, id, p, n, srv) {
   if (!_ku.pulled[k]) {
     var h = (_rowHash[k] || {})[id], mine = e.m(p);
     var v = _kuJudge(k, h ? (_ku.json.get(h) || null) : null, h === undefined, mine, srv || null);
+    if (v.is === 'lost' && srv && n.versionAt && h && _vgMerges(k) && _ku.json.get(h) && !(_ku.tries[tag] > 3)) {   // VGROWS1: goes up from where it started, and is put onto the newer row
+      _vgSetBase(k, id, JSON.parse(_ku.json.get(h)));
+      p.versionAt = p.versionAt || '2000-01-01T00:00:00Z';
+      (_ku.srv[k] = _ku.srv[k] || {})[id] = h;
+      return true;
+    }
     if (v.is === 'keep' && _ku.tries[tag] > 3) v = { is: 'lost', f: srv ? _kuDiff(k, mine, srv) : _kuDiff(k, {}, mine), why: 'refused' };
     if (v.is === 'lost') _kuNotSaved(k, id, p, mine, v.f, v.why || (srv ? 'changed' : 'gone'));
     if (v.is !== 'keep') { if (_ku.tries[tag]) { delete _ku.tries[tag]; _ku.back--; } return false; }
@@ -5341,7 +5347,7 @@ function _kuNotSaved(k, id, o, mine, fields, why) {
 }
 // Stays until it is dismissed, also over a reload.
 function _kuNotice() {
-  var list = _kuNotes().filter(function(x){ return x.u === _ku.owner; }), was = g('ku-notice');
+  var list = _kuNotes().filter(function(x){ return x.u === _ku.owner && !_vgShown[x.nid]; }), was = g('ku-notice');
   if (was) was.remove();
   if (!list.length) return;
   var c = g('toast-container');
@@ -5367,16 +5373,17 @@ function _kuNotice() {
   if (list.length > 4) body.appendChild(_vgEl('div', 'vg-sub', 'and ' + (list.length - 4) + ' more'));
   var b1 = _vgEl('button', 'vg-btn', 'Download a copy'), b2 = _vgEl('button', 'vg-btn ghost', 'Dismiss');
   b1.type = b2.type = 'button';
-  b1.onclick = function(){
+  b1.onclick = function(){ _kuDownload(list); };
+  b2.onclick = function(){ try { localStorage.removeItem(KMI_NOTSAVED); } catch (e) {} el.remove(); };
+  acts.appendChild(b1); acts.appendChild(b2); body.appendChild(acts); c.appendChild(el);
+}
+function _kuDownload(list) {   // VGROWS1: also used by the notice of a refused save
     var t = list.map(function(x){
       return x.name + '\r\n' + (_KU_WHY[x.why] || '') + '\r\n' + Object.keys(x.vals || {}).map(function(f){
         var v = x.vals[f]; return '  ' + _vgLabelAny(x.k, f) + ': ' + (v && typeof v === 'object' ? JSON.stringify(v, null, 2) : (v === null || v === '' ? '(blank)' : v)); }).join('\r\n');
     }).join('\r\n\r\n');
     var a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([t], { type: 'text/plain' }));
     a.download = 'KMI changes not saved.txt'; document.body.appendChild(a); a.click(); a.remove();
-  };
-  b2.onclick = function(){ try { localStorage.removeItem(KMI_NOTSAVED); } catch (e) {} el.remove(); };
-  acts.appendChild(b1); acts.appendChild(b2); body.appendChild(acts); c.appendChild(el);
 }
 function _vgLabelAny(k, f) { return _vgOn(k) ? _vgLabel(k, f) : _vgLabel('cors', f); }
 
@@ -11818,7 +11825,7 @@ async function onProjectAttachmentSelected(ev) {
     // a pull on another device. Non-fatal if push fails — user will see a
     // sync warning via the existing indicator.
     try {
-      await supabaseClient.from('kmi_projects').upsert(toSBProject(p));
+      await kmiVgUpsert('projects', toSBProject(p));
     } catch (e) {
       console.warn('project attachment metadata push warning:', e);
     }
@@ -11880,7 +11887,7 @@ async function rmProjectAttachment(attId) {
   p.attachments = (p.attachments || []).filter(function(a){ return String(a.id) !== String(attId); });
   saveDB();
   try {
-    await supabaseClient.from('kmi_projects').upsert(toSBProject(p));
+    await kmiVgUpsert('projects', toSBProject(p));
   } catch (e) {
     console.warn('project attachment metadata push warning:', e);
   }
@@ -13982,6 +13989,7 @@ function editSubmittal(id) {
     alert('You do not have permission to view submittals.');
     return;
   }
+  _vgFreshForm('submittals', id);   // VGROWS1
   _editSubmittalId = id;
   _subReturnToProject = null;   // default: exit to the global list. Project-tab
                                 // callers (subEditForProject) re-set this after.
@@ -14866,11 +14874,12 @@ async function saveSubmittal() {
   }
   saveDB();
 
-  var _syncErr = '';
+  var _syncErr = '', _vgHit = false;
   if (supabaseClient && record) {
     try {
-      var resp = await supabaseClient.from('kmi_submittals').upsert(toSBSubmittal(record));
-      if (resp && resp.error) { _syncErr = resp.error.message || String(resp.error); console.warn('submittal push warning:', _syncErr); }
+      var resp = await kmiVgUpsert('submittals', toSBSubmittal(record));
+      if (resp && resp.error && resp.error.code === 'VG_CONFLICT') _vgHit = true;   // VGROWS1: the notice says it
+      else if (resp && resp.error) { _syncErr = resp.error.message || String(resp.error); console.warn('submittal push warning:', _syncErr); }
     } catch (e) {
       _syncErr = (e && e.message) ? e.message : String(e);
       console.warn('submittal push threw:', e);
@@ -14881,11 +14890,14 @@ async function saveSubmittal() {
 
   // Re-render the page so the title/delete-button/dates update in place,
   // and the auto-filled dates (sent/response) become visible.
+  if (record && getSubmittal(record.id) === record) { _seedSubmittalEditorState(record); _vgFreshForm('submittals', record.id); }   // VGROWS1: it may hold a colleague's changes too
   renderEditSubmittalPage();
 
   // SUBMIX1: confirm the save (same toast as the rest of the app).
   if (_syncErr) {
     showToast('Saved locally but cloud sync FAILED: ' + _syncErr + '. Save again to retry.', 'error');
+  } else if (_vgHit) {
+    // VGROWS1: the notice is on screen
   } else if (isNew) {
     showToast('Submittal created — you can upload files now', 'success');
   } else {
@@ -15291,7 +15303,7 @@ async function confirmSubmittalImport() {
 
   if (supabaseClient && created.length) {
     try {
-      var resp = await supabaseClient.from('kmi_submittals').upsert(created.map(toSBSubmittal));
+      var resp = await kmiVgUpsert('submittals', created.map(toSBSubmittal));
       if (resp && resp.error) console.warn('submittal import push warning:', resp.error.message);
     } catch (e) {
       console.warn('submittal import push threw:', e);
@@ -15428,8 +15440,8 @@ async function editSubmittalCustomDoc(docId, field, val) {
   saveDB();
   if (supabaseClient) {
     try {
-      var resp = await supabaseClient.from('kmi_submittals').upsert(toSBSubmittal(r));
-      if (resp && resp.error) showToast('Saved locally but cloud sync FAILED: ' + resp.error.message, 'error');
+      var resp = await kmiVgUpsert('submittals', toSBSubmittal(r));
+      if (resp && resp.error && resp.error.code !== 'VG_CONFLICT') showToast('Saved locally but cloud sync FAILED: ' + resp.error.message, 'error');
     } catch (e) {
       showToast('Saved locally but cloud sync FAILED: ' + ((e && e.message) ? e.message : String(e)), 'error');
     }
@@ -15488,7 +15500,7 @@ async function onSubmittalCustomDocSelected(ev) {
     saveDB();
 
     try {
-      var resp = await supabaseClient.from('kmi_submittals').upsert(toSBSubmittal(r));
+      var resp = await kmiVgUpsert('submittals', toSBSubmittal(r));
       if (resp && resp.error) console.warn('submittal customDocs push warning:', resp.error.message);
     } catch (e) {
       console.warn('submittal customDocs push threw:', e);
@@ -15549,7 +15561,7 @@ async function rmSubmittalCustomDoc(docId) {
 
   if (supabaseClient) {
     try {
-      await supabaseClient.from('kmi_submittals').upsert(toSBSubmittal(r));
+      await kmiVgUpsert('submittals', toSBSubmittal(r));
     } catch (e) {
       console.warn('submittal customDocs delete-push threw:', e);
     }
@@ -15717,7 +15729,7 @@ async function _persistSubmittalLineItems(r) {
   saveDB();
   if (supabaseClient) {
     try {
-      var resp = await supabaseClient.from('kmi_submittals').upsert(toSBSubmittal(r));
+      var resp = await kmiVgUpsert('submittals', toSBSubmittal(r));
       if (resp && resp.error) console.warn('submittal lineItems push warning:', resp.error.message);
     } catch (e) {
       console.warn('submittal lineItems push threw:', e);
@@ -16720,7 +16732,7 @@ async function onSubmittalResponseDocSelected(ev) {
     saveDB();
 
     try {
-      var resp = await supabaseClient.from('kmi_submittals').upsert(toSBSubmittal(r));
+      var resp = await kmiVgUpsert('submittals', toSBSubmittal(r));
       if (resp && resp.error) console.warn('submittal responseDocs push warning:', resp.error.message);
     } catch (e) {
       console.warn('submittal responseDocs push threw:', e);
@@ -16781,7 +16793,7 @@ async function rmSubmittalResponseDoc(docId) {
 
   if (supabaseClient) {
     try {
-      await supabaseClient.from('kmi_submittals').upsert(toSBSubmittal(r));
+      await kmiVgUpsert('submittals', toSBSubmittal(r));
     } catch (e) {
       console.warn('submittal responseDocs delete-push threw:', e);
     }
@@ -16912,7 +16924,7 @@ async function createSubmittalRevision(originalId) {
 
   if (supabaseClient) {
     try {
-      var r = await supabaseClient.from('kmi_submittals').upsert(toSBSubmittal(rev));
+      var r = await kmiVgUpsert('submittals', toSBSubmittal(rev));
       if (r && r.error) console.warn('revision push warning:', r.error.message);
     } catch (e) {
       console.warn('revision push threw:', e);
@@ -18693,7 +18705,7 @@ function psbMarkSent(id) {
   if ((s.status || 'draft') === 'draft') s.status = 'sent';
   saveDB();
   if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-    supabaseClient.from('kmi_submittals').upsert(toSBSubmittal(s)).then(function(rr){
+    kmiVgUpsert('submittals', toSBSubmittal(s)).then(function(rr){
       if (rr && rr.error) console.warn('kmi_submittals sentDate upsert error:', rr.error.message);
     }).catch(function(rr){ console.warn('kmi_submittals sentDate upsert exception:', rr); });
   }
@@ -19748,11 +19760,8 @@ async function saveTmTicket() {
       }
     }
     if (syncOk) {
-      // Also push the project so the bumped seq is durable across devices
-      try {
-        var prjRes = await supabaseClient.from('kmi_projects').upsert(toSBProject(p));
-        if (prjRes && prjRes.error) console.warn('Project seq sync warning:', prjRes.error.message);
-      } catch (e) { console.warn('Project seq sync exception:', e); }
+      // VGROWS1: this used to send the whole project, for a counter that isn't
+      // one of its columns. An old tab put its old copy of the project back.
     } else if (lastErr) {
       var em = (lastErr && lastErr.message) ? lastErr.message : String(lastErr);
       alert('Ticket ' + ticket.ticketNumber + ' was saved locally but cloud sync failed: ' + em + '\nIt will retry on next push.');
@@ -22685,12 +22694,7 @@ async function confirmSmartUploadTicket() {
       break;
     }
   }
-  if (syncOk) {
-    try {
-      var prjRes = await supabaseClient.from('kmi_projects').upsert(toSBProject(p));
-      if (prjRes && prjRes.error) console.warn('Project seq sync warning:', prjRes.error.message);
-    } catch (e) { console.warn('Project seq sync exception:', e); }
-  } else if (lastErr) {
+  if (!syncOk && lastErr) {   // VGROWS1: no longer sends the project along
     var em = (lastErr && lastErr.message) ? lastErr.message : String(lastErr);
     showToast('Ticket ' + ticket.ticketNumber + ' saved locally; cloud sync failed and will retry. (' + em + ')', 'error');
   }
@@ -28293,10 +28297,6 @@ async function ocoImpSave() {
       l.createdCorId = String(nc.id);
       created.push(ocoCorLabel(nc));
     }
-    if (toCreate.length) {
-      var pr = await supabaseClient.from('kmi_projects').upsert(toSBProject(p));
-      if (pr && pr.error) console.warn('[oco] project seq sync', pr.error.message);
-    }
     // 2. The PDF
     if (st.file) {
       var safe = String(st.file.name || 'owner-co.pdf').replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 80);
@@ -28726,8 +28726,6 @@ async function xcSave() {
   if (maxSeq && Number(p.nextCorSeq || 0) <= maxSeq) {
     p.nextCorSeq = maxSeq + 1;
     saveDB();
-    try { var pr = await supabaseClient.from('kmi_projects').upsert(toSBProject(p)); if (pr && pr.error) console.warn('[xc] project seq', pr.error.message); }
-    catch (e) { console.warn('[xc] project seq', e); }
   }
   db.activity = db.activity || [];
   db.activity.unshift({ text: created + ' COR' + (created === 1 ? '' : 's') + ' imported from Excel (Pending)', type: 'won', time: 'Just now' });
@@ -30013,9 +30011,6 @@ async function saveCor() {
         console.warn('COR sync error:', upRes.error.message);
         alert('COR created locally but cloud sync failed: ' + upRes.error.message + '\nIt will retry on next push.');
       }
-      // Push the project so nextCorSeq survives a fresh device pull
-      var prjRes = await supabaseClient.from('kmi_projects').upsert(toSBProject(p));
-      if (prjRes && prjRes.error) console.warn('Project sync error:', prjRes.error.message);
     }
   } catch (e) {
     console.warn('COR sync exception:', e);
@@ -30906,11 +30901,6 @@ async function confirmSmartUploadCor() {
           showToast('COR ' + newCor.corNumber + ' saved locally; cloud sync failed (' + em + '). Will retry next push.', 'error');
         }
       }
-      // Best-effort project sync (for nextCorSeq bump)
-      try {
-        var prjRes = await supabaseClient.from('kmi_projects').upsert(toSBProject(p));
-        if (prjRes && prjRes.error) console.warn('Project nextCorSeq sync warning:', prjRes.error.message);
-      } catch (e) { console.warn('Project sync exception:', e); }
     }
   } catch (e) {
     console.warn('COR sync exception:', e);
@@ -41460,8 +41450,8 @@ function saveCostJob(){
   _cjEditId = null;
   if (supabaseClient) {
     var payload = toSBProject(rec);
-    supabaseClient.from('kmi_projects').upsert(payload).then(function(r){
-      if (r && r.error) showToast('Cost job saved on this device, but cloud sync failed: ' + r.error.message, 'error');
+    kmiVgUpsert('projects', payload).then(function(r){
+      if (r && r.error && r.error.code !== 'VG_CONFLICT') showToast('Cost job saved on this device, but cloud sync failed: ' + r.error.message, 'error');
     }, function(e){ showToast('Cost job cloud sync failed: ' + ((e && e.message) || e), 'error'); });
   }
 }
@@ -45606,6 +45596,7 @@ function editProject(id, initialTab) {
   if (_isShopUser()) { alert('Your role can view the project list only, not individual project records.'); return; }
   var p = getProj(id); if (!p) { alert('Project not found.'); return; }
   if (!_canAccessProject(p)) { alert("You don't have access to that project — it isn't assigned to you."); return; }
+  _vgFreshForm('projects', id);   // VGROWS1
   _editProjectId = id;
   _newProjectFromOppId = null;
   setActivePage('projects');
@@ -53246,7 +53237,7 @@ async function onProjectParameterChange(paramId, kind) {
 
   if (supabaseClient) {
     try {
-      var r = await supabaseClient.from('kmi_projects').upsert(toSBProject(p));
+      var r = await kmiVgUpsert('projects', toSBProject(p));
       if (r && r.error) console.warn('project formParameters push warning:', r.error.message);
     } catch (e) {
       console.warn('project formParameters push threw:', e);
@@ -63848,7 +63839,7 @@ async function prodResolveAddSave(rowId, custId) {
   saveDB();
   try {
     if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-      var r1 = await supabaseClient.from('kmi_projects').upsert(toSBProject(p));
+      var r1 = await kmiVgUpsert('projects', toSBProject(p));
       if (r1 && r1.error) throw r1.error;
     }
   } catch(e) { console.warn('resolve add: project sync failed', e); }
@@ -64179,7 +64170,8 @@ async function prodSaveEstimate() {
   var btn = g('prod-save-btn'); if (btn) { btn.disabled = true; btn.textContent = 'Saving\u2026'; }
   try {
     if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-      var res = await supabaseClient.from('kmi_projects').upsert(toSBProject(p));
+      var res = await kmiVgUpsert('projects', toSBProject(p));
+      if (res && res.error && res.error.code === 'VG_CONFLICT') return;   // VGROWS1: the notice says it
       if (res && res.error) throw res.error;
     }
     if (typeof showToast === 'function') showToast('Production estimate saved'); else alert('Production estimate saved');
@@ -72192,7 +72184,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-30-SELECT2';   // SELECT2: each masonry selection says its mortar and joint sealant, was 2026-12-30-MERGEHRS1
+var KMI_BUILD = '2026-12-30-VGROWS1';   // VGROWS1: projects, submittals and proposals refuse an old copy and keep both people's changes, was 2026-12-30-SELECT2
 
 var _kmiSessionId = (function(){
   try {
@@ -72598,7 +72590,8 @@ function fromSBSubmittal(r) {
     createdAt:r.created_at||null,
     createdByUserId:r.created_by_user_id||null,
     updatedAt:r.updated_at||null,
-    updatedByUserId:r.updated_by_user_id||null
+    updatedByUserId:r.updated_by_user_id||null,
+    versionAt:r.version_at||null   // VGROWS1
   };
 }
 
@@ -73088,7 +73081,8 @@ function fromSBProposal(r) {
     customIncs:r.custom_incs||[], customExcs:r.custom_excs||[],
     // Rebid provenance -- see toSBProposal.
     copiedFromProposalId:r.copied_from_proposal_id||null,
-    lastEmailedAt:r.last_emailed_at||null, lastEmailedTo:r.last_emailed_to||null
+    lastEmailedAt:r.last_emailed_at||null, lastEmailedTo:r.last_emailed_to||null,
+    versionAt:r.version_at||null   // VGROWS1
   };
 }
 
@@ -73236,7 +73230,8 @@ function fromSBProject(r) {
     spFolderStatus:            r.sp_folder_status        || null,
     spFolderUrl:               r.sp_folder_url           || null,
     spFolderError:             r.sp_folder_error         || null,
-    spFolderUpdatedAt:         r.sp_folder_updated_at    || null
+    spFolderUpdatedAt:         r.sp_folder_updated_at    || null,
+    versionAt:                 r.version_at              || null   // VGROWS1: never in toSBProject
   };
 }
 
@@ -74716,6 +74711,11 @@ function DP_TABLES() {
     // rows are written only by direct calls, so they merge as-is (direct).
     { k:'opportunities', t:'kmi_opportunities', from:fromSBOpp, page:['opportunities','opp-detail','bid-inbox'], refresh:function(){ _ogRefreshOppViews(); },
       serverKeys:_OG_SERVER_KEYS, removeIf:function(inc){ return !!inc.deletedAt; } },   // OGUARD2
+    // VGROWS1
+    { k:'projects',      t:'kmi_projects',      from:fromSBProject,   page:['projects'], refresh:function(){ renderProjects(); },
+      serverKeys:['spFolderStatus','spFolderUrl','spFolderError','spFolderUpdatedAt'] },
+    { k:'submittals',    t:'kmi_submittals',    from:fromSBSubmittal, page:['submittals'], refresh:function(){ renderSubmittals(); } },
+    { k:'proposals',     t:'kmi_proposals',     from:fromSBProposal,  page:['opportunities','opp-detail'], refresh:function(){ _ogRefreshOppViews(); } },
     { k:'bidInvites',    t:'kmi_bid_invites',   from:fromSBBidInvite, direct:true, page:['opp-detail','bid-inbox'], refresh:function(){ _ogRefreshOppViews(); } },
     { k:'bidInbox',      t:'kmi_bid_inbox',     from:fromSBBidInbox,  direct:true, page:['bid-inbox'], refresh:function(){ _ogRefreshInbox(); }, after:function(){ updateBidInboxNavCount(); } }
   ];
@@ -74834,7 +74834,7 @@ function _dpMerge(e, rows) {
       return;
     }
     if (curH === null || base[id] !== curH) { if (_dpCopyServerKeys(e, cur, inc)) st.merged++; st.kept++; return; }   // OGUARD2: server fields still land   // unsaved local edit keeps its OLD version stamp
-    Object.keys(cur).forEach(function(key){ if (!(key in inc)) delete cur[key]; });
+    Object.keys(cur).forEach(function(key){ if (!(key in inc) && _vgKeepLocal(e.k).indexOf(key) < 0) delete cur[key]; });   // VGROWS1
     Object.assign(cur, inc);
     base[id] = h;
     _vgSetBase(e.k, id, mapped);   // VG1
@@ -75027,6 +75027,9 @@ function _vgEditing(k, id) {
   if (k === 'tmTickets') return pid === 'pg-new-tm-ticket' && typeof _editTmTicketId !== 'undefined' && _editTmTicketId != null && String(_editTmTicketId) === String(id);
   if (k === 'cors')      return pid === 'pg-new-cor' && typeof _editCorId !== 'undefined' && _editCorId != null && String(_editCorId) === String(id);
   if (k === 'opportunities') return pid === 'pg-new-opportunity' && typeof _editOppId !== 'undefined' && _editOppId != null && String(_editOppId) === String(id);   // OGUARD1
+  if (k === 'projects')   return pid === 'pg-new-project' && _editProjectId != null && String(_editProjectId) === String(id);   // VGROWS1
+  if (k === 'submittals') return pid === 'pg-edit-submittal' && _editSubmittalId != null && String(_editSubmittalId) === String(id);
+  if (k === 'proposals')  return pid === 'pg-new-proposal' && _editProposalId != null && String(_editProposalId) === String(id);
   return false;
 }
 
@@ -75077,8 +75080,15 @@ function _vgUpsert(k, payload) {
     var arr = Array.isArray(payload) ? payload : [payload];
     var by = _vgIndex(k);
     var rows = arr.map(function(p){
-      var o = Object.assign({}, p), loc = by[String(p.id)];
+      var loc = by[String(p.id)];
+      if (loc && e.merge && _vgHeld[k][String(p.id)]) {   // VGROWS1: a form filled in before someone else's change came in
+        _vgAgain(k, String(p.id), _vgRebase(k, String(p.id)));
+        Object.assign(p, _vgMap(k, loc));
+        if (!_vgEditing(k, p.id)) delete _vgHeld[k][String(p.id)];
+      }
+      var o = Object.assign({}, p);
       o.base_version_at = (loc && loc.versionAt) || null;   // read at send time, inside the lock
+      if (e.merge && !_vgBase[k][String(p.id)]) o.base_version_at = null;   // VGROWS1: a new row, maybe copied from another
       if (e.stampUser) o.updated_by_user_id = (_currentUser && _currentUser.id != null) ? String(_currentUser.id) : null;   // OGUARD1
       return o;
     });
@@ -75088,12 +75098,16 @@ function _vgUpsert(k, payload) {
     if (!r || r.error) return r;
     var got = {};
     (r.data || []).forEach(function(x){ got[String(x.id)] = x.version_at || null; });
+    if (k === 'proposals' && (r.data || []).some(function(x){ return !rows.some(function(o){ return String(o.id) === String(x.id); }); })) {   // VGROWS1: the server kept one under another number
+      rows.forEach(function(o){ if (!(String(o.id) in got)) got[String(o.id)] = null; });
+    }
     var rej = [];
     rows.forEach(function(o, i){
       var id = String(o.id), loc = by[id];
       if (Object.prototype.hasOwnProperty.call(got, id)) {
         if (loc && got[id]) loc.versionAt = got[id];
         _vgSetBase(k, id, arr[i]);
+        if (e.merge && _rowHash[k]) _rowHash[k][id] = _rowHash64(JSON.stringify(arr[i]));   // VGROWS1: the push has nothing left to send
       } else {
         rej.push({ id: id, sent: arr[i] });
       }
@@ -75168,6 +75182,15 @@ function _vgApply(k, items) {
 
 // Push-loop path: runs after the loop baselined the table, still under _syncing.
 async function _vgSettle(k, rej) {
+  if (_vgMerges(k)) {   // VGROWS1
+    var s = await _vgMergeSend(k, rej);
+    if (!s.error) return null;
+    (s.left || []).forEach(function(id){   // still unsent, measured from where it started
+      if (_vgBase[k][id] && _rowHash[k]) _rowHash[k][id] = _rowHash64(_vgBase[k][id]);
+    });
+    delete _tblHash[k];
+    return s.error;
+  }
   var c = await _vgClassify(k, rej);
   if (c.error) {
     // Couldn't load the current version: leave the edits dirty so the next
@@ -75185,6 +75208,11 @@ async function _vgSettle(k, rej) {
 async function kmiVgUpsert(k, payload) {
   var r = await _vgUpsert(k, payload);
   if (!r || r.error || !r.vgRejected || !r.vgRejected.length) return r;
+  if (_vgMerges(k)) {   // VGROWS1
+    var s = await _vgMergeSend(k, r.vgRejected);
+    if (s.error) return { data: r.data, error: s.error };
+    return s.lost ? { data: r.data, error: { code: 'VG_CONFLICT', message: 'Someone else changed the same thing first. Their version is loaded, and the notice shows what wasn\u2019t saved.' } } : r;
+  }
   var c = await _vgClassify(k, r.vgRejected);
   if (c.error) {
     return { data: r.data, error: { message: 'Could not confirm the save - please try again (' + c.error + ')' } };
@@ -75252,6 +75280,7 @@ function _vgNotify(items) {
                       by: _vgWho(it.raw).name, version: it.raw.version_at, lost: it.lost.join(', ') });
   });
   _vgLast = _vgLast.slice(0, 25);
+  var _vgNids = _vgKeepNote(items);   // VGROWS1
   console.warn('[vg] ' + items.length + ' change(s) not saved - someone saved first. kmiVgReport() for detail.');
 
   var c = document.getElementById('toast-container');
@@ -75266,6 +75295,7 @@ function _vgNotify(items) {
   var close = function() {
     if (el._dismissed) return;
     el._dismissed = true;
+    _vgDropNote(_vgNids);   // VGROWS1
     el.classList.add('dismissing');
     setTimeout(function(){ if (el.parentNode) el.parentNode.removeChild(el); }, 220);
   };
@@ -75281,12 +75311,20 @@ function _vgNotify(items) {
     var it = items[0], e = _VG[it.k], who = _vgWho(it.raw), when = _vgWhen(it.raw.version_at);
     body.appendChild(_vgEl('div', 'vg-title', 'Your change to ' + e.name(it.inc) + ' wasn\u2019t saved'));
     body.appendChild(_vgEl('div', 'vg-sub', who.self
-      ? 'You saved this ' + e.noun + ' from another window or device' + (when ? ' at ' + when : '') + '. That version is loaded now.'
+      ? it.lostVals ? 'You changed the same thing from another window or device' + (when ? ' at ' + when : '') + ', so that version stays. Anything else you changed is saved.'   // VGROWS1
+      : 'You saved this ' + e.noun + ' from another window or device' + (when ? ' at ' + when : '') + '. That version is loaded now.'
+      : it.lostVals ? who.name + ' changed the same thing' + (when ? ' at ' + when : '') + ', so ' + (who.name === 'Someone' ? 'that' : 'their') + ' version stays. Anything else you changed is saved.'   // VGROWS1
       : who.name + ' changed this ' + e.noun + (when ? ' at ' + when : '') + '. ' +
         (who.name === 'Someone' ? 'The latest' : 'Their') + ' version is loaded now.'));
     var box = _vgEl('div', 'vg-box');
-    box.appendChild(_vgEl('div', 'vg-box-h', it.hadBase ? 'What you changed' : 'Your values that weren\u2019t saved'));
-    it.lost.slice(0, 6).forEach(function(f){
+    box.appendChild(_vgEl('div', 'vg-box-h', it.lostVals ? 'Not saved' : it.hadBase ? 'What you changed' : 'Your values that weren\u2019t saved'));
+    if (it.lostVals) it.lostVals.slice(0, 6).forEach(function(l){   // VGROWS1
+      var line = _vgEl('div', 'vg-line');
+      line.appendChild(document.createTextNode(l.name + ' \u2192 '));
+      line.appendChild(_vgEl('b', null, l.text));
+      box.appendChild(line);
+    });
+    else it.lost.slice(0, 6).forEach(function(f){
       var line = _vgEl('div', 'vg-line');
       line.appendChild(document.createTextNode(_vgLabel(it.k, f) + ' \u2192 '));
       line.appendChild(_vgEl('b', null, _vgFmt(it.k, f, it.mine[f])));
@@ -75304,7 +75342,7 @@ function _vgNotify(items) {
       var who = _vgWho(it.raw), when = _vgWhen(it.raw.version_at);
       txt.appendChild(_vgEl('div', 'vg-row-name', _VG[it.k].name(it.inc)));
       txt.appendChild(_vgEl('div', 'vg-row-meta', [who.self ? 'You (other window)' : who.name, when,
-        'you changed ' + it.lost.slice(0, 3).map(function(f){ return _vgLabel(it.k, f); }).join(', ') +
+        'you changed ' + it.lost.slice(0, 3).map(function(f, i){ return it.lostVals ? it.lostVals[i].name : _vgLabel(it.k, f); }).join(', ') +
         (it.lost.length > 3 ? ' +' + (it.lost.length - 3) : '')].filter(Boolean).join(' \u00b7 ')));
       row.appendChild(txt);
       row.appendChild(openBtn(it, 'Open', false));
@@ -75315,9 +75353,369 @@ function _vgNotify(items) {
   var dis = _vgEl('button', 'vg-btn ghost', 'Dismiss');
   dis.type = 'button';
   dis.onclick = close;
+  if (_vgNids.length) {   // VGROWS1
+    var cpy = _vgEl('button', 'vg-btn', 'Download a copy');
+    cpy.type = 'button';
+    cpy.onclick = function(){ _kuDownload(_kuNotes().filter(function(x){ return _vgNids.indexOf(x.nid) >= 0; })); };
+    acts.appendChild(cpy);
+  }
   acts.appendChild(dis);
   body.appendChild(acts);
   c.appendChild(el);
+}
+
+// ── VGROWS1: projects, submittals and proposals ─────────────────────
+// Same check as above, but these rows hold many separate things, and two
+// people often change different ones. So a refused save isn't dropped: what
+// was changed here is put onto the newer row and sent again. Only where both
+// changed the same thing does the saved value stay, and then the notice says
+// what wasn't saved. Lists are compared item by item.
+//   form:   columns a page writes from its form, all of them, on every Save
+//   groups: columns that only make sense together
+//   whole:  columns never put together from two people's versions
+//   noDel:  put together only when neither side removed an item
+_VG.projects = {
+  t: 'kmi_projects', noun: 'project', merge: true, skip: [],
+  name: function(r){ return ((r && r.number) ? r.number + ' ' : '') + ((r && r.name) || 'project'); },
+  open: function(id){
+    var here = _vgEditing('projects', id), p = getProj(id);
+    if (_isMobile) { openMobileProjectDetail(p ? p.id : id); return; }
+    if (p && typeof _isCostJob === 'function' && _isCostJob(p)) { nav('cost-jobs'); return; }
+    editProject(p ? p.id : id, here ? _npActiveTab : undefined);
+  },
+  from: function(x){ return fromSBProject(x); },
+  form: ['number', 'name', 'customer_id', 'address', 'city', 'state', 'zip', 'contract_amount', 'types', 'type', 'kmi_assignments',
+         'contact_assignments', 'payroll_department', 'customer_job_number', 'foundation_customer_no', 'start_date', 'end_date', 'status',
+         'exclude_from_reports', 'ap_tax_exempt', 'mat_eq_markup_pct', 'sub_markup_pct', 'cor_form_type', 'bond_rate_pct',
+         'co_default_labor_cost_code', 'co_default_material_cost_code', 'co_default_sub_cost_code'],
+  inputs: { number: 'nprj-num', name: 'nprj-name', address: 'nprj-addr', city: 'nprj-city', state: 'nprj-state', zip: 'nprj-zip',
+            contract_amount: 'nprj-amt', payroll_department: 'nprj-payroll-dept', customer_job_number: 'nprj-cust-job-num',
+            start_date: 'nprj-start-date', end_date: 'nprj-end-date', status: 'nprj-status', mat_eq_markup_pct: 'nprj-mateq-markup',
+            sub_markup_pct: 'nprj-sub-markup', cor_form_type: 'nprj-cor-form', bond_rate_pct: 'nprj-bond-rate',
+            co_default_labor_cost_code: 'nprj-co-labor-cc', co_default_material_cost_code: 'nprj-co-mat-cc', co_default_sub_cost_code: 'nprj-co-sub-cc' },
+  groups: [['type', 'types'], ['customer_id', 'contact_assignments']],
+  whole: ['labor_rates', 'bpr_materials'], noDel: ['prod_estimate'],
+  labels: { number: 'Project number', customer_id: 'Customer', contract_amount: 'Contract amount', type: 'Type', types: 'Project types',
+            kmi_assignments: 'KMI team', contact_assignments: 'Customer contacts', material_list: 'Materials', labor_rates: 'Labor rates',
+            prod_estimate: 'Production estimate', procurement_items: 'Procurement', bpr_materials: 'Bid materials',
+            form_parameters: 'Project parameters', mat_eq_markup_pct: 'Mat/Eq markup %', sub_markup_pct: 'Sub markup %',
+            bond_rate_pct: 'Bond rate %', cor_form_type: 'COR form', exclude_from_reports: 'Leave out of reports',
+            customer_job_number: 'Customer job #', foundation_customer_no: 'Foundation customer', ap_tax_exempt: 'A/P tax exempt' }
+};
+_VG.submittals = {
+  t: 'kmi_submittals', noun: 'submittal', merge: true, skip: [],
+  name: function(r){ return 'Submittal ' + ((r && (r.kmiSubmittalNo || r.itemName || r.id)) || ''); },
+  open: function(id){ if (_isMobile) { mobOpenSubmittal(id); return; } var s = getSubmittal(id), back = _vgEditing('submittals', id) ? _subReturnToProject : null; editSubmittal(s ? s.id : id); _subReturnToProject = back; },
+  from: function(x){ return fromSBSubmittal(x); },
+  form: ['project_id', 'kmi_submittal_no', 'customer_submittal_no', 'csi_section', 'item_name', 'description', 'package_name', 'product_ids',
+         'product_id', 'is_custom', 'selected_doc_ids', 'status', 'response', 'due_date', 'sent_date', 'response_date', 'response_notes', 'notes', 'form_values'],
+  groups: [['product_ids', 'product_id', 'is_custom']],
+  labels: { kmi_submittal_no: 'KMI #', customer_submittal_no: 'Customer #', csi_section: 'Spec section', item_name: 'Item', package_name: 'Package',
+            product_ids: 'Products', product_id: 'Product', is_custom: 'Custom item', selected_doc_ids: 'Documents picked', due_date: 'Due date',
+            sent_date: 'Sent date', response_date: 'Response date', response_notes: 'Response notes', custom_documents: 'Uploaded files',
+            response_documents: 'Response files', line_items: 'Listed items', form_values: 'Form answers', project_id: 'Project' }
+};
+_VG.proposals = {
+  t: 'kmi_proposals', noun: 'proposal', merge: true, skip: [],
+  name: function(r){ return 'Proposal ' + ((r && r.id) || ''); },
+  open: function(id){ var p = getProp(id); if (p && p.opportunityId) openOppDetail(p.opportunityId); },
+  from: function(x){ return fromSBProposal(x); },
+  form: [],   // its form closes on Save
+  groups: [['costs', 'value', 'alternate_costs', 've_costs']],   // one price, never half of each
+  whole: ['costs', 'alternate_costs', 've_costs'],
+  labels: { value: 'Total', inc: 'Clarifications', pc: 'Project clarifications', exc: 'Exclusions', costs: 'Pricing', alternate_costs: 'Alternates',
+            ve_costs: 'VE pricing', custom_incs: 'Typed clarifications', custom_excs: 'Typed exclusions', customer_id: 'Customer',
+            last_emailed_at: 'Last emailed', last_emailed_to: 'Last emailed to' }
+};
+_vgBase.projects = {}; _vgBase.submittals = {}; _vgBase.proposals = {};
+// While a record's page is open, its form can still show what a column held
+// before someone else's change came in. k -> id -> column -> { was, now }
+var _vgHeld = { projects: {}, submittals: {}, proposals: {} };
+var _vgShown = {};   // notices on screen, so a load doesn't list them a second time
+
+function _vgMerges(k) { return _vgOn(k) && !!_VG[k].merge; }
+
+function _vmSame(a, b) {
+  if (a === b) return true;
+  var n = function(v){ v = _kuNorm(v); return typeof v === 'number' ? Math.round(v * 1000) / 1000 : v; };
+  return JSON.stringify(n(a)) === JSON.stringify(n(b));
+}
+function _vmObj(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+// A list by item. An item without an id of its own is its own key, so editing
+// it reads as removing one and adding another. Null = can't be told apart.
+function _vmIndex(list) {
+  if (list === null || list === undefined) list = [];
+  if (!Array.isArray(list)) return null;
+  var out = { keys: [], by: {}, loose: false };
+  for (var i = 0; i < list.length; i++) {
+    var x = list[i], o = _vmObj(x);
+    var key = o && x.id != null && x.id !== '' ? 'i' + x.id : o && x.userId ? 'u' + x.userId : o && x.pmId ? 'p' + x.pmId : null;
+    if (key === null) { key = 'j' + JSON.stringify(x); out.loose = true; }
+    if (Object.prototype.hasOwnProperty.call(out.by, key)) return null;
+    out.keys.push(key); out.by[key] = x;
+  }
+  return out;
+}
+function _vmName(x) {
+  if (!_vmObj(x)) return String(x);
+  if (x.userId || x.pmId) {
+    var u = (x.userId ? db.users : db.pms || []).find(function(y){ return String(y.id) === String(x.userId || x.pmId); });
+    return u ? ((u.firstName || '') + ' ' + (u.lastName || '')).trim() : 'person';
+  }
+  return String(x.description || x.itemName || x.name || x.fileName || x.label || x.text || x.id || 'item').slice(0, 60);
+}
+// b: what it was, m: mine, t: theirs. Returns both put together. Where both
+// changed the same thing it is theirs, and mine goes in lost.
+function _vmMerge(b, m, t, path, lost, noDel) {
+  if (_vmSame(m, t) || _vmSame(m, b)) return t;
+  if (_vmSame(t, b)) return m;
+  var clash = function(){ lost.push({ path: path, v: m }); return t; };
+  if (_vmObj(m) && _vmObj(t) && (_vmObj(b) || b === null || b === undefined)) {
+    var o = {}, base = b || {};
+    Object.keys(t).concat(Object.keys(m).filter(function(x){ return !(x in t); })).forEach(function(x){
+      var v = _vmMerge(base[x], m[x], t[x], path.concat(x), lost, noDel);
+      if (v !== undefined) o[x] = v;
+    });
+    return o;
+  }
+  if (!Array.isArray(m) || !Array.isArray(t)) return clash();
+  var B = _vmIndex(b), M = _vmIndex(m), T = _vmIndex(t);
+  if (!B || !M || !T) return clash();
+  var has = function(ix, x){ return Object.prototype.hasOwnProperty.call(ix.by, x); };
+  var mDel = B.keys.filter(function(x){ return !has(M, x); }), tDel = B.keys.filter(function(x){ return !has(T, x); });
+  if (noDel && (mDel.length || tDel.length)) return clash();
+  if ((B.loose || M.loose || T.loose) && mDel.some(function(x){ return x[0] === 'j' && tDel.indexOf(x) >= 0; }) &&
+      M.keys.some(function(x){ return !has(B, x); }) && T.keys.some(function(x){ return !has(B, x); })) return clash();   // both rewrote the same line
+  var out = [], at = {};
+  var put = function(x, v, i){ if (i === undefined) out.push([x, v]); else out.splice(i, 0, [x, v]); };
+  T.keys.forEach(function(x){
+    if (has(M, x)) put(x, _vmMerge(B.by[x], M.by[x], T.by[x], path.concat(_vmName(T.by[x])), lost, noDel));
+    else if (!has(B, x)) put(x, T.by[x]);                               // they added it
+    else if (!_vmSame(T.by[x], B.by[x])) { put(x, T.by[x]); lost.push({ path: path.concat(_vmName(T.by[x])), v: '(removed)' }); }   // I removed it, they changed it
+  });
+  M.keys.forEach(function(x, i){
+    if (has(T, x)) return;
+    if (has(B, x)) { if (!_vmSame(M.by[x], B.by[x])) lost.push({ path: path.concat(_vmName(M.by[x])), v: M.by[x] }); return; }   // they removed it, I changed it
+    var pos;
+    for (var j = i - 1; j >= 0 && pos === undefined; j--) out.forEach(function(o, n){ if (o[0] === M.keys[j]) pos = n + 1; });
+    put(x, M.by[x], pos === undefined ? (i === 0 ? 0 : undefined) : pos);
+  });
+  return out.map(function(o){ return o[1]; });
+}
+// One whole row. lost: [{ f, path, v }]. theirs: columns someone else changed.
+function _vgMerge3(k, base, mine, srv) {
+  var e = _VG[k], skip = _VG_SKIP.concat(e.skip || []), row = Object.assign({}, srv), lost = [], theirs = [], done = {}, b = base || {};
+  if ('updated_at' in mine) { row.updated_at = mine.updated_at; row.updated_by_user_id = mine.updated_by_user_id; }
+  var cols = Object.keys(mine).filter(function(f){ return skip.indexOf(f) < 0; });
+  var my = {}, th = {};
+  cols.forEach(function(f){
+    my[f] = !_vmSame(b[f], mine[f]) || !base; th[f] = !_vmSame(b[f], srv[f]) || !base;
+    if (th[f] && !_vmSame(mine[f], srv[f])) theirs.push(f);
+  });
+  (e.groups || []).forEach(function(gr){
+    if (!gr.some(function(f){ return my[f]; }) || !gr.some(function(f){ return th[f]; })) return;
+    gr.forEach(function(f){ done[f] = 1; if (my[f] && !_vmSame(mine[f], srv[f])) lost.push({ f: f, path: [], v: mine[f] }); });
+  });
+  cols.forEach(function(f){
+    if (done[f] || !my[f]) return;
+    if (!th[f]) { row[f] = mine[f]; return; }
+    if (_vmSame(mine[f], srv[f])) return;
+    if ((e.whole || []).indexOf(f) >= 0 || !base) { lost.push({ f: f, path: [], v: mine[f] }); return; }
+    var l = [];
+    row[f] = _vmMerge(b[f], mine[f], srv[f], [], l, (e.noDel || []).indexOf(f) >= 0);
+    l.forEach(function(x){ lost.push({ f: f, path: x.path, v: x.v }); });
+  });
+  return { row: row, lost: lost, theirs: theirs,
+           send: cols.some(function(f){ return !_vmSame(row[f], srv[f]); }) };
+}
+
+function _vgEntry(k) { return SYNC_TABLES().filter(function(x){ return x.k === k; })[0]; }
+function _vgKeepLocal(k) { return k === 'projects' ? ['nextTmTicketSeq', 'nextCorSeq'] : []; }   // counters only this page has
+// Puts changed columns onto the page's own object, and touches nothing else.
+function _vgPutCols(k, cur, from, to) {
+  var a = _VG[k].from(from), b = _VG[k].from(to);
+  Object.keys(b).forEach(function(x){ if (JSON.stringify(a[x]) !== JSON.stringify(b[x])) cur[x] = b[x]; });
+}
+// A form saved here was filled in before someone else's change came in: what
+// wasn't touched in it takes their value, what was is put together with it.
+function _vgRebase(k, id) {
+  var held = _vgHeld[k] && _vgHeld[k][id], cur = held ? _vgIndex(k)[id] : null, lost = [];
+  if (!cur) return lost;
+  var row = _vgMap(k, cur), out = Object.assign({}, row);
+  Object.keys(held).forEach(function(f){
+    var l = [], h = held[f];
+    out[f] = _vmMerge(h.was, row[f], h.now, [], l);
+    l.forEach(function(x){ lost.push({ f: f, path: x.path, v: x.v, raw: h.raw }); });
+    if (h.lost && _vmSame(row[f], h.was) && !_vmSame(h.was, h.now)) lost.push({ f: f, path: [], v: h.was, raw: h.raw });   // the same refused value, saved again
+  });
+  _vgPutCols(k, cur, row, out);
+  return lost;
+}
+function _vgAgain(k, id, lost) {
+  var cur = _vgIndex(k)[id]; if (!lost.length || !cur) return;
+  _vgNotify([{ k: k, id: id, raw: lost[0].raw || {}, inc: cur, mine: {}, lost: lost.map(function(l){ return l.f; }),
+               lostVals: lost.map(function(l){ return _vgLostVal(k, l); }) }]);
+}
+// A form was just filled from the record, so nothing in it is old.
+function _vgFreshForm(k, id) {
+  if (!_vgHeld[k] || !_vgHeld[k][String(id)]) return;
+  _vgRebase(k, String(id)); delete _vgHeld[k][String(id)];
+}
+// Shows their value in the open form where it still shows what it was.
+function _vgSyncInputs(k, id) {
+  var held = _vgHeld[k][id], map = _VG[k].inputs || {};
+  if (!held) return;
+  Object.keys(held).forEach(function(f){
+    var el = map[f] ? g(map[f]) : null, h = held[f];
+    if (!el || el === document.activeElement) return;
+    var v = _kuNorm(el.value), was = _kuNorm(h.was);
+    if (!(v === was || (v === null && was === 0) || (v === 0 && was === null))) return;
+    el.value = (h.now === null || h.now === undefined || (f === 'contract_amount' && !Number(h.now))) ? '' : h.now;
+    delete held[f];
+  });
+  if (!Object.keys(held).length) delete _vgHeld[k][id];
+  if (k === 'projects') { var p = _vgIndex(k)[id], h = g('nprj-heading'); if (p && h) h.textContent = [p.number, p.name].filter(Boolean).join(' - '); }
+}
+
+// The server has 'saved' (mapped) at 'version'. sent: this page's row when it
+// went. Anything typed since then stays, and goes up with the next save.
+function _vgTake(k, id, raw, saved, sent, version, m) {
+  var e = _vgEntry(k), list = db[k] || (db[k] = []), cur = _vgIndex(k)[id];
+  if (!cur) return null;
+  var now = _vgMap(k, cur), fin = saved;
+  if (JSON.stringify(now) !== JSON.stringify(sent)) fin = _vgMerge3(k, sent, now, saved).row;
+  var inc = _VG[k].from(Object.assign({}, raw, fin)), keep = _vgKeepLocal(k);
+  inc.versionAt = version || raw.version_at || null;
+  if (_vgEditing(k, id)) {
+    var held = _vgHeld[k][id] || (_vgHeld[k][id] = {}), lostF = {};
+    m.lost.forEach(function(x){ lostF[x.f] = 1; });
+    m.theirs.forEach(function(f){
+      if (_VG[k].form.indexOf(f) < 0) return;
+      if (!held[f]) held[f] = { was: sent[f] };
+      held[f].now = saved[f]; held[f].raw = { updated_by_user_id: raw.updated_by_user_id, version_at: raw.version_at };
+      if (lostF[f]) held[f].lost = 1;
+    });
+    if (!Object.keys(held).length) delete _vgHeld[k][id];
+  }
+  Object.keys(cur).forEach(function(x){ if (!(x in inc) && keep.indexOf(x) < 0) delete cur[x]; });
+  Object.assign(cur, inc);
+  (_rowHash[k] || (_rowHash[k] = {}))[id] = _rowHash64(JSON.stringify(saved));
+  _vgSetBase(k, id, saved);
+  if (_dpDeferred[k]) delete _dpDeferred[k][id];
+  var s = _rowDiff(e).changed === 0 ? _tblSnapshot(k) : null;
+  if (s !== null) _tblHash[k] = s; else delete _tblHash[k];
+  return cur;
+}
+
+// Refused rows: load them, put this page's changes on top, send again.
+// Resolves to { error } or { lost: how many of my values weren't saved }.
+async function _vgMergeSend(k, rej) {
+  var e = _VG[k], todo = rej.map(function(x){ return String(x.id); }), out = [], gone = [], seen = {};
+  for (var n = 0; n < 4 && todo.length; n++) {
+    var res;
+    try { res = await supabaseClient.from(e.t).select('*').in('id', todo); }
+    catch (x) { res = { error: x }; }
+    if (!res || res.error) return { error: { message: 'Could not confirm the save \u2014 please try again (' + ((res && res.error && res.error.message) || 'no answer') + ')' }, left: todo };
+    var srv = {}, send = [];
+    (res.data || []).forEach(function(r){ srv[String(r.id)] = r; });
+    if (todo.some(function(id){ return !srv[id]; })) {   // deleted, or is it that this person may not read any more?
+      var any; try { any = await supabaseClient.from(e.t).select('id').limit(1); } catch (x) { any = null; }
+      if (!any || any.error || !(any.data || []).length) return { error: { message: 'Could not confirm the save \u2014 please try again' }, left: todo };
+    }
+    todo.forEach(function(id){
+      var raw = srv[id], cur = _vgIndex(k)[id];
+      if (!cur) return;
+      if (!raw) { gone.push(id); return; }
+      _vgAgain(k, id, _vgRebase(k, id));
+      var base = null, sent = _vgMap(k, cur), bj = _vgBase[k][id];
+      if (bj) { try { base = JSON.parse(bj); } catch (x) {} }
+      var m = _vgMerge3(k, base, sent, _vgMap(k, e.from(raw)));
+      send.push({ id: id, raw: raw, sent: sent, m: m });
+    });
+    var rows = send.filter(function(x){ return x.m.send; }), got = {};
+    if (rows.length) {
+      var r = await _vgLocked(k, (function(rs){ return async function(){
+        try { return await supabaseClient.from(e.t).upsert(rs).select('id,version_at'); } catch (x) { return { error: x }; }
+      }; })(rows.map(function(x){ return Object.assign({}, x.m.row, { base_version_at: x.raw.version_at }); })));
+      if (!r || r.error) return { error: { message: (r && r.error && r.error.message) || 'no answer' }, left: todo };
+      (r.data || []).forEach(function(x){ got[String(x.id)] = x.version_at; });
+    }
+    todo = [];
+    send.forEach(function(x){
+      if (x.m.send && !(x.id in got)) { todo.push(x.id); return; }   // someone was quicker again
+      var cur = _vgTake(k, x.id, x.raw, x.m.row, x.sent, got[x.id], x.m);
+      if (cur) out.push({ k: k, id: x.id, raw: x.raw, inc: cur, mine: x.sent, m: x.m });
+    });
+  }
+  gone.forEach(function(id){
+    var cur = _vgIndex(k)[id], base = null; if (!cur) return;
+    try { base = JSON.parse(_vgBase[k][id]); } catch (x) {}
+    var row = _vgMap(k, cur);
+    _kuNotSaved(k, id, cur, row, _kuDiff(k, base || {}, row), 'gone');
+    db[k] = db[k].filter(function(o){ return o !== cur; });
+    if (_rowHash[k]) delete _rowHash[k][id];
+    delete _vgBase[k][id]; delete _tblHash[k];
+  });
+  if (gone.length) _kuNotice();
+  _vgRefreshView(k);
+  var lost = 0;
+  out.forEach(function(x){
+    if (_vgEditing(k, x.id)) _vgSyncInputs(k, x.id);
+    lost += x.m.lost.length;
+    if (!x.m.lost.length && x.m.theirs.length && _vgEditing(k, x.id)) _vgAlso(x);
+  });
+  _vgNotify(out.filter(function(x){ return x.m.lost.length; }).map(function(x){
+    x.lost = x.m.lost.map(function(l){ return l.f; }); x.lostVals = x.m.lost.map(function(l){ return _vgLostVal(k, l); }); return x; }));
+  if (todo.length) return { error: { message: 'Others are saving this at the same moment. Please try again' }, left: todo };
+  return { lost: lost + gone.length };
+}
+function _vgLostVal(k, l) {
+  var v = l.v, last = l.path.length ? l.path[l.path.length - 1] : null;
+  var name = [_vgLabel(k, l.f)].concat(l.path.map(function(x){ return String(x).replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' '); })).join(' \u203a ');
+  return { name: name, v: v, text: last !== null && _vmObj(v) ? '(changed)' : _vgFmt(k, l.f, v) };
+}
+// Nothing was lost, but the page someone is looking at was changed by someone else too.
+function _vgAlso(x) {
+  var e = _VG[x.k], who = _vgWho(x.raw);
+  var el = _vgEl('div', 'toast vg'), body = _vgEl('div', 'toast-msg'), acts = _vgEl('div', 'vg-acts');
+  el.appendChild(_vgEl('div', 'toast-icon', '\u2713')); el.appendChild(body);
+  body.appendChild(_vgEl('div', 'vg-title', 'Your change is saved'));
+  body.appendChild(_vgEl('div', 'vg-sub', (who.self ? 'You also changed this ' + e.noun + ' in another window' : who.name + ' also changed this ' + e.noun) + ' (' +
+    x.m.theirs.slice(0, 3).map(function(f){ return _vgLabel(x.k, f); }).join(', ') + (x.m.theirs.length > 3 ? ' +' + (x.m.theirs.length - 3) : '') + '). Both are kept.'));
+  var b1 = _vgEl('button', 'vg-btn', 'Show the latest'), b2 = _vgEl('button', 'vg-btn ghost', 'Dismiss');
+  b1.type = b2.type = 'button';
+  b1.onclick = function(){ el.remove(); e.open(x.inc.id); };
+  b2.onclick = function(){ el.remove(); };
+  acts.appendChild(b1); acts.appendChild(b2); body.appendChild(acts);
+  _vgToasts().appendChild(el);
+  setTimeout(function(){ el.remove(); }, 20000);
+}
+function _vgToasts() {
+  var c = document.getElementById('toast-container');
+  if (!c) { c = _vgEl('div', 'toast-container'); c.id = 'toast-container'; document.body.appendChild(c); }
+  return c;
+}
+// What wasn't saved also stays in this browser until the notice is dismissed,
+// so a reload doesn't lose what someone typed.
+function _vgKeepNote(items) {
+  var ids = [], list = _kuNotes();
+  items.forEach(function(it, i){
+    if (!it.lostVals) return;
+    var nid = Date.now().toString(36) + i + Math.random().toString(36).slice(2, 6), vals = {};
+    it.lostVals.forEach(function(l){ vals[l.name] = l.v; });
+    list.push({ u: _ku.owner, k: it.k, id: it.id, name: _VG[it.k].name(it.inc), why: 'changed', vals: vals, at: new Date().toISOString(), nid: nid });
+    ids.push(nid); _vgShown[nid] = 1;
+  });
+  if (ids.length) try { localStorage.setItem(KMI_NOTSAVED, JSON.stringify(list.slice(-50))); } catch (x) {}
+  return ids;
+}
+function _vgDropNote(ids) {
+  if (!ids.length) return;
+  ids.forEach(function(n){ delete _vgShown[n]; });
+  try {
+    var l = _kuNotes().filter(function(x){ return ids.indexOf(x.nid) < 0; });
+    if (l.length) localStorage.setItem(KMI_NOTSAVED, JSON.stringify(l)); else localStorage.removeItem(KMI_NOTSAVED);
+  } catch (x) {}
 }
 
 function kmiVgReport() {
@@ -75381,7 +75779,7 @@ async function pushToSupabase() {
       if (_st.ok) {
         _rowHash[_e.k] = _d.hashes;                 // pre-send hashes, by design
         if (_tSnap !== null) _tblHash[_e.k] = _tSnap;
-        if (_vgRej) await _vgSettle(_e.k, _vgRej);   // VG1: take server copies, re-baseline, notice
+        if (_vgRej) { var _vgErr = await _vgSettle(_e.k, _vgRej); if (_vgErr) errs.push(_e.lbl + ': ' + _vgErr.message); }   // VG1: take server copies, re-baseline, notice. VGROWS1: or put both together
       }
       _rdRun.tables.push(_st);
     }
@@ -76094,6 +76492,8 @@ async function _bf2PullImpl() {
     if (opps && !opps.error) _dpNoteMax('opportunities', opps.data);   // OGUARD1
     db.proposals     = (props.data  || []).map(fromSBProposal);
     db.projects      = (projs.data  || []).map(fromSBProject);
+    if (props && !props.error) _dpNoteMax('proposals', props.data);   // VGROWS1
+    if (projs && !projs.error) _dpNoteMax('projects', projs.data);
     db.activity      = (acts.data   || []).map(_kmiActFromServer);   // PAGEFIX8
 
     // Budget feature tables — non-fatal if missing (pre-Chunk-1 cloud).
@@ -76256,6 +76656,7 @@ async function _bf2PullImpl() {
     // Submittals (Round 2A) — same preserve-on-missing pattern
     if (subsRes && !subsRes.error) {
       db.submittals = (subsRes.data || []).map(fromSBSubmittal);
+      _dpNoteMax('submittals', subsRes.data);   // VGROWS1
     } else if (subsRes && subsRes.error) {
       console.warn('kmi_submittals load error (table missing?):', subsRes.error.message);
       if (!Array.isArray(db.submittals)) db.submittals = [];
@@ -76441,6 +76842,7 @@ async function _bf2PullImpl() {
     _ku.hold = false;   // BSTORE1
     _bf2VgSnap('tmTickets', _bf2KeptCore); _bf2VgSnap('cors', _bf2KeptCore);   // VG1
     _bf2VgSnap('opportunities', _bf2KeptCore);   // OGUARD1
+    _bf2VgSnap('projects', _bf2KeptCore); _bf2VgSnap('submittals', _bf2KeptCore); _bf2VgSnap('proposals', _bf2KeptCore);   // VGROWS1
     var _oppLinksFixed = _oppLinkSave ? _kmiOppLinkRepairs().filter(function(x){ return x.sure; }) : [];   // PAGEFIX6
     _oppLinksFixed.forEach(function(x){ x.opp.proposalId = x.pid; });
     if (_oppLinksFixed.length) console.log('[links] saving ' + _oppLinksFixed.length + ' repaired opportunity\u2192proposal link(s): ' + _oppLinksFixed.map(function(x){ return x.opp.id + '\u2192' + x.pid; }).join(', '));
