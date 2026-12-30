@@ -15854,7 +15854,8 @@ async function rmSubmittalLineItem(itemId) {
 // browser copy or the wholesale push. All writes are to single rows.
 // ═══════════════════════════════════════════════════════════════════════
 var _sel = { pid: null, ok: false, err: '', rows: [], acks: [], subs: {}, cat: '', showSup: true,
-             form: null, reasonOn: null, busy: false, seq: 0, tab: 'submittals', tabPid: null };
+             form: null, reasonOn: null, busy: false, seq: 0, tab: 'submittals', tabPid: null,
+             mateAcks: [], mf: null };   // SELECT2: who saw which mortar and sealant, the "new mortar" panel
 var SEL_CATEGORIES = ['Mortar', 'Joint Sealant', 'Face Brick', 'CMU', 'Cast Stone', 'Stone', 'Precast', 'Weep Vents', 'Flashing'];
 var SEL_CSI = { '04 05': 'Mortar', '07 92': 'Joint Sealant', '04 21': 'Face Brick', '04 26': 'Face Brick', '04 22': 'CMU',
                 '04 72': 'Cast Stone', '04 42': 'Stone', '04 43': 'Stone', '03 45': 'Precast', '07 65': 'Flashing' };
@@ -15873,7 +15874,7 @@ function _selClean(x) {   // rows written before the status split
 // Loads one job. Resolves false (with _sel.err set) when it couldn't.
 async function selLoad(pid) {
   var mine = ++_sel.seq;
-  if (String(_sel.pid) !== String(pid)) { _sel.pid = pid; _sel.ok = false; _sel.rows = []; _sel.acks = []; _sel.subs = {}; _sel.cat = ''; }
+  if (String(_sel.pid) !== String(pid)) { _sel.pid = pid; _sel.ok = false; _sel.rows = []; _sel.acks = []; _sel.mateAcks = []; _sel.mf = null; _sel.subs = {}; _sel.cat = ''; }
   try {
     if (!supabaseClient) throw new Error('No connection to the server.');
     var res = await Promise.all([
@@ -15882,15 +15883,17 @@ async function selLoad(pid) {
     ]);
     if (res[0].error) throw new Error(res[0].error.message);
     if (res[1].error) throw new Error(res[1].error.message);
-    var rows = res[0].data || [], acks = [];
+    var rows = res[0].data || [], acks = [], mateAcks = [];
     if (rows.length) {
-      var a = await supabaseClient.from('kmi_selection_acks').select('*').in('selection_id', rows.map(function(x){ return x.id; }));
-      if (a.error) throw new Error(a.error.message);
-      acks = a.data || [];
+      var ids = rows.map(function(x){ return x.id; });
+      var a = await Promise.all(['kmi_selection_acks', 'kmi_selection_mate_acks'].map(function(t){ return supabaseClient.from(t).select('*').in('selection_id', ids); }));
+      if (a[0].error) throw new Error(a[0].error.message);
+      if (a[1].error) throw new Error(a[1].error.message);
+      acks = a[0].data || []; mateAcks = a[1].data || [];
     }
     if (mine !== _sel.seq) return false;   // a newer load took over
     var subs = {}; (res[1].data || []).forEach(function(x){ subs[String(x.id)] = _selClean(x); });
-    _sel.rows = rows; _sel.acks = acks; _sel.subs = subs; _sel.ok = true; _sel.err = '';
+    _sel.rows = rows; _sel.acks = acks; _sel.mateAcks = mateAcks; _sel.subs = subs; _sel.ok = true; _sel.err = '';
     return true;
   } catch (e) {
     if (mine === _sel.seq) { _sel.ok = false; _sel.err = String((e && e.message) || e); console.warn('[selections] load', e); }
@@ -15958,6 +15961,65 @@ function selMissing() {
   });
 }
 
+// ── SELECT2: the mortar and the joint sealant that go with a unit ─────
+// Brick, CMU, precast, stone and the like each say which mortar and which
+// joint sealant go with them. The answer is one of the job's own mortar or
+// sealant selections (so one mortar serves many units, and replacing it
+// carries over to all of them), or "none", or "by others" for sealant.
+var SEL_MATES = [
+  { k: 'mortar',  t: 'Mortar',        cat: 'Mortar',        csi: /^04 05/, re: /mortar/i },
+  { k: 'sealant', t: 'Joint sealant', cat: 'Joint Sealant', csi: /^07 92/, re: /sealant|caulk/i }
+];
+function selKind(x) {
+  var c = String((x && x.category) || '');
+  if (/mortar ?net|weep/i.test(c)) return '';
+  if (/sealant|caulk/i.test(c)) return 'sealant';
+  if (/mortar/i.test(c)) return 'mortar';
+  return /brick|block|cmu|masonry|stone|precast|granite|marble|basalt|terra ?cotta|gfrc|coping|veneer|tile|sill/i.test(c) && !/flashing|lintel|insulation|cleaner|anchor/i.test(c) ? 'unit' : '';
+}
+// What a unit says about one of them:
+//   unset    not picked yet
+//   none / others
+//   line     picked and approved        (m.line)
+//   pending  picked, not approved yet   (m.line)
+//   ended    what was picked is no longer used and there isn't exactly one line in its place
+function selMate(x, k) {
+  if (x[k + '_none']) return { st: x[k + '_none'] };
+  if (x[k + '_id'] == null) return { st: 'unset' };
+  var m = _selRow(x[k + '_id']), seen = {};
+  while (m && selSuperseded(m) && !seen[m.id]) {   // follow it to what replaced it
+    seen[m.id] = 1;
+    var n = selReplacement(m); m = n.length === 1 ? n[0] : null;
+  }
+  return !m || selSuperseded(m) ? { st: 'ended' } : { st: selLive(m) ? 'line' : 'pending', line: m };
+}
+function selMateOpen(x, k) { var st = selMate(x, k).st; return st === 'unset' || st === 'ended'; }
+function selMateLines(x) {   // the approved mortar and sealant shown with a unit
+  if (selKind(x) !== 'unit') return [];
+  return SEL_MATES.map(function(d){ var m = selMate(x, d.k); return m.st === 'line' ? m.line : null; }).filter(Boolean);
+}
+function selUnits() { return _sel.rows.filter(function(x){ return selKind(x) === 'unit' && !selSuperseded(x); }); }
+function selUsedWith(m) {   // the units a mortar or sealant line goes with
+  var k = selKind(m); if (k !== 'mortar' && k !== 'sealant') return [];
+  return selUnits().filter(function(x){ var a = selMate(x, k); return a.line && String(a.line.id) === String(m.id); });
+}
+function selName(x) { return x.category + (x.color || x.product ? ' \u2014 ' + (x.color || x.product) : ''); }
+// Has this person seen the line, its answers, and the mortar and sealant on it?
+function selSeen(x, uid) {
+  var by = function(a){ return String(a.user_id) === String(uid); };
+  var ack = selAcksOf(x).filter(by)[0] || null;
+  var ans = !(x.mates_rev > 0) || _sel.mateAcks.some(function(a){ return by(a) && String(a.selection_id) === String(x.id) && a.mates_rev === x.mates_rev; });
+  return { ack: ack, all: !!ack && ans && selMateLines(x).every(function(m){ return selAcksOf(m).some(by); }) };
+}
+// The cards the field gets: every line in use, except mortar and sealant that
+// are already shown on a unit. Due = this person hasn't seen all of it.
+function selCards() {
+  var live = _sel.rows.filter(selLive), on = {};
+  live.forEach(function(x){ selMateLines(x).forEach(function(m){ on[m.id] = 1; }); });
+  return { main: live.filter(function(x){ return !on[x.id]; }), shared: live.filter(function(x){ return on[x.id]; }) };
+}
+function selDue() { return _currentUser ? selCards().main.filter(function(x){ return !selSeen(x, _currentUser.id).all; }) : []; }
+
 // ── Who acknowledges ──────────────────────────────────────────────────
 function _selFieldRole(a) {
   var u = getUser(a.userId) || {};
@@ -15977,7 +16039,7 @@ function selCanAck(p) {
     ((p && Array.isArray(p.kmiAssignments)) ? p.kmiAssignments : []).some(function(a){
       return a && String(a.userId) === String(_currentUser.id) && /superintendent|foreman/i.test(a.role || ''); });
 }
-function selMine(x) { return selAcksOf(x).filter(function(a){ return _currentUser && String(a.user_id) === String(_currentUser.id); })[0] || null; }
+function selMine(x) { var a = _currentUser ? selSeen(x, _currentUser.id) : {}; return a.all ? a.ack : null; }   // SELECT2: with its mortar and sealant
 function _selUser(id) {
   var u = getUser(id) || getUser(Number(id)) || {};
   return ((u.firstName || '') + ' ' + (u.lastName || '')).trim() || u.email || 'Someone';
@@ -15990,9 +16052,11 @@ async function selAck(id, btn) {
   if (_sel.busy) return; _sel.busy = true;
   if (btn) { btn.disabled = true; btn.textContent = 'Saving\u2026'; }
   try {
-    var r = await supabaseClient.from('kmi_selection_acks').upsert(
-      { selection_id: id, user_id: Number(_currentUser.id) }, { onConflict: 'selection_id,user_id', ignoreDuplicates: true });
-    if (r.error) throw new Error(/row-level security/i.test(r.error.message) ? 'this selection has just changed. Look at the list again.' : r.error.message);
+    // SELECT2: one tap for the whole card. The server checks that nothing on it changed since.
+    var x = _selRow(id); if (!x) throw new Error('this selection has just changed. Look at the list again.');
+    var r = await supabaseClient.rpc('kmi_selection_ack', { p_id: x.id, p_rev: x.mates_rev || 0,
+      p_seen: [x].concat(selMateLines(x)).map(function(m){ return { id: m.id, at: m.updated_at }; }) });
+    if (r.error) throw new Error(r.error.message);
     showToast('Acknowledged', 'success');
   } catch (e) { showToast('Not acknowledged: ' + (e.message || e), 'error'); }
   _sel.busy = false;
@@ -16020,13 +16084,139 @@ function selSrcHtml(x) {
     '<div style="font-size:11px;color:#777">' + (selIsApproved(b.response) ? subEsc(subResponseMeta(b.response).label) + (b.response_date ? ' ' + ocoFmtDate(b.response_date) : '') : 'Not approved yet') + '</div>';
 }
 function selAckHtml(x, crew) {
-  var acks = selAcksOf(x), have = {};
-  var out = acks.map(function(a){ have[a.user_id] = 1; return '<div style="color:#1F4D2A">\u2713 ' + subEsc(_selUser(a.user_id)) + ' ' + _selWhen(a.acked_at) + '</div>'; });
-  if (selLive(x)) {
-    crew.filter(function(id){ return !have[id]; }).forEach(function(id){ out.push('<div style="color:#8A5300">Waiting on ' + subEsc(_selUser(id)) + '</div>'); });
+  var acks = selAcksOf(x), have = {}, live = selLive(x);
+  var wait = function(id, what){ return '<div style="color:#8A5300">Waiting on ' + subEsc(_selUser(id)) + (what || '') + '</div>'; };
+  var out = acks.map(function(a){
+    have[a.user_id] = 1;
+    return '<div style="color:#1F4D2A">\u2713 ' + subEsc(_selUser(a.user_id)) + ' ' + _selWhen(a.acked_at) + '</div>' +
+      (live && !selSeen(x, a.user_id).all && crew.some(function(id){ return String(id) === String(a.user_id); }) ? wait(a.user_id, ' for the mortar or sealant') : '');
+  });
+  if (live) {
+    crew.filter(function(id){ return !have[id]; }).forEach(function(id){ out.push(wait(id)); });
     if (!crew.length && !acks.length) out.push('<div style="color:#999">No superintendent or foreman on this job</div>');
   }
   return out.join('') || '<span style="color:#999">\u2014</span>';
+}
+
+// ── SELECT2: picking the mortar and the sealant, on the computer ──────
+function selMateText(m, k) {
+  return m.st === 'line' ? '' : m.st === 'pending' ? 'Waiting on approval' : m.st === 'none' ? (k === 'mortar' ? 'No mortar here' : 'None needed here')
+    : m.st === 'others' ? 'By others, not KMI\'s work' : m.st === 'ended' ? 'No longer used, pick again' : 'Not picked yet';
+}
+// The choices. v is what is picked now: a line id, none, others or ''.
+function _selMateOpts(k, v, first) {
+  var o = function(val, t){ return '<option value="' + subEsc(val) + '"' + (String(v) === String(val) ? ' selected' : '') + '>' + subEsc(t) + '</option>'; };
+  var ls = _sel.rows.filter(function(x){ return selKind(x) === k && !selSuperseded(x); });
+  ls.sort(function(a, b){ return (selLive(b) ? 1 : 0) - (selLive(a) ? 1 : 0) || a.id - b.id; });
+  return o('', first) + (ls.length ? '<optgroup label="On this job">' + ls.map(function(x){ return o(x.id, (x.color || x.product || x.manufacturer || x.category) + (x.color && x.product && ls.filter(function(y){ return y.color === x.color; }).length > 1 ? ' \u00b7 ' + x.product : '') + (selLive(x) ? '' : ' (waiting on approval)')); }).join('') + '</optgroup>' : '') +
+    o('new', '+ New ' + (k === 'mortar' ? 'mortar' : 'joint sealant') + '\u2026') +
+    (k === 'mortar' ? o('none', 'No mortar here') : o('others', 'By others, not KMI\'s work') + o('none', 'None needed here'));
+}
+function selMateCell(x, d, edit) {
+  var m = selMate(x, d.k), l = m.line, open = m.st === 'unset' || m.st === 'ended';
+  var note = l && l.conditions ? '<div style="font-size:12px;color:#5A607A">' + subEsc(l.conditions) + '</div>' : '';
+  var warn = open || m.st === 'pending' ? '<div style="font-size:11px;font-weight:500;color:#8A5300">' + selMateText(m, d.k) + '</div>' : '';
+  if (!edit || selSuperseded(x)) return l ? '<span style="display:flex;gap:8px;align-items:center">' + selSwatch(l, 18) + '<span>' + subEsc(l.color || l.product || l.category) + '<div style="font-size:11px;color:#777">' + selMaker(l) + '</div></span></span>' + note + (m.st === 'pending' ? warn : '')
+    : '<span style="color:' + (open ? '#8A5300' : '#5A607A') + '">' + selMateText(m, d.k) + '</span>';
+  return '<span style="display:flex;gap:7px;align-items:center">' + (l ? selSwatch(l, 18) : '') + '<select aria-label="' + d.t + ' for ' + subEsc(selName(x)) + '" data-mate="' + d.k + x.id + '" onchange="selMatePick(' + x.id + ',\'' + d.k + '\',this.value)" style="font-size:13px;padding:5px 6px;width:100%;min-width:130px;max-width:210px' + (open ? ';border-color:var(--ac);background:#FFFBEF' : '') + '">' +
+    _selMateOpts(d.k, l ? l.id : m.st === 'none' || m.st === 'others' ? m.st : '', 'Not picked yet') + '</select></span>' + (m.st === 'unset' ? '' : warn) + (l && selMaker(l) ? '<div style="font-size:11px;color:#777;margin-top:2px">' + selMaker(l) + '</div>' : '') + note;
+}
+function _selMatePatch(k, v) {
+  var p = {}; p[k + '_id'] = /^\d+$/.test(v) ? Number(v) : null; p[k + '_none'] = v === 'none' || v === 'others' ? v : null; return p;
+}
+// Sets one answer on one or more units.
+async function _selMateSet(ids, k, v) {
+  var xs = ids.map(_selRow).filter(Boolean), t = SEL_MATES.filter(function(d){ return d.k === k; })[0].t;
+  var ok = await _selWrite(async function(){
+    var rs = await Promise.all(xs.map(function(x){ return _selUpdate(x, _selMatePatch(k, String(v))); }));
+    return rs.filter(function(r){ return r.error || !(r.data || []).length; })[0] || rs[0];
+  });
+  if (ok) showToast(t + (v === '' ? ' cleared' : ' saved') + (xs.length > 1 ? ' on ' + xs.length + ' selections' : ''), 'success');
+  return ok;
+}
+function selMatePick(id, k, v) {
+  if (v === 'new') { selMateNew(k, [id]); return; }
+  _selMateSet([id], k, v);
+}
+// The bar above the list: fills every blank with one pick.
+function selMateBlanks(k) { return selUnits().filter(function(x){ return selMateOpen(x, k); }); }
+function selMateFill(k, v) {
+  var ids = selMateBlanks(k).map(function(x){ return x.id; }); if (!ids.length || !v) return;
+  if (v === 'new') { selMateNew(k, ids); return; }
+  _selMateSet(ids, k, v);
+}
+function selMateBar() {
+  var b = SEL_MATES.map(function(d){ return { d: d, n: selMateBlanks(d.k).length }; }).filter(function(q){ return q.n; });
+  if (!b.length) return '';
+  var p = getProj(_sel.pid), mats = (p && Array.isArray(p.bprMaterials)) ? p.bprMaterials : [];
+  var bid = !mats.length ? '' : mats.some(function(m){ return m && /sealant|caulk/i.test((m.description || '') + ' ' + (m.itemName || '')); })
+    ? 'This job\'s bid includes joint sealant.' : 'No joint sealant is listed in this job\'s bid materials.';
+  return '<div style="background:#FFF6E0;border:1px solid #E3C77A;border-radius:8px;padding:11px 14px;font-size:13px;margin-bottom:12px;display:flex;gap:10px 22px;flex-wrap:wrap;align-items:center"><strong>Still to pick</strong>' +
+    b.map(function(q){ return '<label style="display:flex;gap:8px;align-items:center;text-transform:none;letter-spacing:0;font-size:13px;font-weight:400;color:#1a1a1a">' + q.d.t + ' on ' + q.n + '<select data-fill="' + q.d.k + '" onchange="selMateFill(\'' + q.d.k + '\',this.value)" style="font-size:13px;padding:5px 6px;width:auto;max-width:230px">' + _selMateOpts(q.d.k, '', q.n > 1 ? 'Use one for all ' + q.n + '\u2026' : 'Pick\u2026') + '</select></label>'; }).join('') +
+    (bid && b.some(function(q){ return q.d.k === 'sealant'; }) ? '<span style="font-size:12px;color:#5C4410">' + bid + '</span>' : '') + '</div>';
+}
+// A new mortar or sealant line, tied to the units that are ticked.
+function _selMateSubs(k) {   // likely submittals first, newest first
+  var d = SEL_MATES.filter(function(q){ return q.k === k; })[0], prods = function(b){ return (Array.isArray(b.product_ids) ? b.product_ids : []).concat(b.product_id ? [b.product_id] : []).map(getProduct).filter(Boolean); };
+  return Object.keys(_sel.subs).map(function(i){
+    var b = _sel.subs[i], t = (b.item_name || '') + ' ' + (b.response_notes || '');
+    var pr = prods(b).filter(function(p){ return d.re.test((p.name || '') + ' ' + (p.category || '')) && !/mortar ?net|backer/i.test(p.name || ''); })[0] || null;
+    var hit = d.csi.test(b.csi_section || '') || d.re.test(t) || !!pr;
+    return { b: b, pr: pr, s: (hit ? 4 : 0) + (selIsApproved(b.response) ? 2 : 0) + (hit && d.re.test(b.response_notes || '') ? 1 : 0) };
+  }).sort(function(x, y){ return y.s - x.s || y.b.id - x.b.id; });
+}
+function selMateNew(k, ids) {
+  var top = _selMateSubs(k)[0], own = selSource(_selRow(ids[0]));
+  _sel.mf = { k: k, ids: ids.map(String), sub: '', manufacturer: '', product: '', color: '', applies_to: '', conditions: '', swatch: '' };
+  _selMateSub(top && top.s >= 4 ? top.b.id : own ? own.id : top.b.id);
+  selRepaint();
+  var c = g('sel-mf-color'); if (c) { c.scrollIntoView({ block: 'center' }); c.focus(); }
+}
+function _selMateSub(id) {   // the submittal behind it; its product fills what is still blank or was filled this way
+  var F = _sel.mf, q = _selMateSubs(F.k).filter(function(z){ return String(z.b.id) === String(id); })[0]; if (!q) return;
+  var mf = q.pr ? getManufacturer(q.pr.manufacturerId) : null, auto = { manufacturer: (mf && mf.name) || '', product: (q.pr && q.pr.name) || '' };
+  ['manufacturer', 'product'].forEach(function(f){ if (!F[f] || (F.auto && F[f] === F.auto[f])) F[f] = auto[f]; });
+  F.sub = String(id); F.auto = auto;
+}
+function selMatePanel() {
+  var F = _sel.mf; if (!F) return '';
+  var d = SEL_MATES.filter(function(q){ return q.k === F.k; })[0], sub = selSub(F.sub), H = function(k){ return ' value="' + subEsc(F[k]) + '" oninput="_sel.mf.' + k + '=this.value"'; };
+  return '<div id="sel-mf" style="margin-bottom:14px;background:#fff;border:1px solid var(--ac);border-radius:10px;padding:14px 16px"><div style="font-size:13px;font-weight:700;color:var(--kmi);margin-bottom:10px">New ' + d.t.toLowerCase() + '</div>' +
+    '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px">' +
+      '<div class="fgr"><label for="sel-mf-sub">Approved on *</label><select id="sel-mf-sub" onchange="_selMateSub(this.value);selRepaint()">' + _selMateSubs(F.k).map(function(q){ var b = q.b; return '<option value="' + b.id + '"' + (String(b.id) === F.sub ? ' selected' : '') + '>' + subEsc(selSubNo(b) + ' ' + (b.item_name || '') + (selIsApproved(b.response) ? '' : ' (not approved yet)')) + '</option>'; }).join('') + '</select></div>' +
+      '<div class="fgr"><label for="sel-mf-color">Color name / code *</label><input id="sel-mf-color"' + H('color') + '></div>' +
+      '<div class="fgr"><label for="sel-mf-mfr">Manufacturer</label><input id="sel-mf-mfr"' + H('manufacturer') + '></div>' +
+      '<div class="fgr"><label for="sel-mf-prod">Product</label><input id="sel-mf-prod"' + H('product') + '></div>' +
+      '<div class="fgr"><label for="sel-mf-cond">Conditions / architect notes</label><input id="sel-mf-cond" placeholder="' + (F.k === 'mortar' ? 'e.g. Concave joint' : 'Optional') + '"' + H('conditions') + '></div>' +
+      '<div class="fgr"><label for="sel-mf-app">Applies to</label><input id="sel-mf-app" placeholder="Filled from the ticks below"' + H('applies_to') + '></div>' +
+      '<div class="fgr"><label>Screen color</label><div style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="sel-mf-sw-on" aria-label="Show a screen color"' + (F.swatch ? ' checked' : '') + ' style="width:18px;height:18px" onchange="_sel.mf.swatch=this.checked?(g(\'sel-mf-sw\').value):\'\'">' +
+        '<input type="color" id="sel-mf-sw" aria-label="Screen color" value="' + (F.swatch || '#c8c2b4') + '" style="width:54px;height:32px;padding:2px" oninput="_sel.mf.swatch=this.value;g(\'sel-mf-sw-on\').checked=true"></div></div>' +
+    '</div>' +
+    (sub && (sub.response_notes || '').trim() ? '<div style="margin-top:8px;font-size:12px;color:#5A607A"><strong>Response on ' + subEsc(selSubNo(sub)) + ':</strong> ' + subEsc(sub.response_notes.replace(/\s+/g, ' ').trim()) + '</div>' : '') +
+    (sub && !selIsApproved(sub.response) ? '<div style="margin-top:8px;font-size:12px;color:#8A5300">' + subEsc(selSubNo(sub)) + ' isn\'t approved yet. Until it is, the field sees "waiting on approval" and not the color.</div>' : '') +
+    '<div style="margin-top:12px;font-size:12px;font-weight:600;color:var(--kmi)">Goes with</div>' + selUnits().map(function(x){
+      var m = selMate(x, F.k), has = m.line ? 'now ' + (m.line.color || m.line.product) : m.st === 'unset' || m.st === 'ended' ? '' : 'now: ' + selMateText(m, F.k).toLowerCase();
+      return '<label style="display:flex;gap:8px;align-items:center;text-transform:none;letter-spacing:0;font-size:13px;font-weight:400;color:#1a1a1a;margin-top:6px;cursor:pointer"><input type="checkbox" data-unit="' + x.id + '" style="width:17px;height:17px"' + (F.ids.indexOf(String(x.id)) >= 0 ? ' checked' : '') + ' onchange="selMateTick(' + x.id + ',this.checked)"><span>' + subEsc(selName(x)) + ' <span style="color:#5A607A">\u00b7 ' + subEsc(x.applies_to) + (has ? ' (' + subEsc(has) + ')' : '') + '</span></span></label>'; }).join('') +
+    '<div style="margin-top:12px;display:flex;justify-content:flex-end;gap:8px"><button type="button" class="btn" onclick="_sel.mf=null;selRepaint()">Cancel</button><button type="button" class="btn btn-p" id="sel-mf-save" onclick="selMateSave()">Add ' + d.t.toLowerCase() + '</button></div></div>';
+}
+function selMateTick(id, on) { var F = _sel.mf; F.ids = F.ids.filter(function(i){ return i !== String(id); }).concat(on ? [String(id)] : []); }
+async function selMateSave() {
+  var F = _sel.mf; if (!F || _sel.busy) return;
+  var d = SEL_MATES.filter(function(q){ return q.k === F.k; })[0], sub = selSub(F.sub);
+  if (!F.color.trim()) { showToast('Type the color.', 'error'); var c = g('sel-mf-color'); if (c) c.focus(); return; }
+  if (!F.ids.length) { showToast('Tick what it goes with.', 'error'); return; }
+  var where = []; F.ids.map(_selRow).filter(Boolean).forEach(function(x){ if (where.indexOf(x.applies_to) < 0) where.push(x.applies_to); });
+  var made = null;
+  var ok = await _selWrite(async function(){
+    var r = await supabaseClient.from('kmi_selections').insert({ project_id: Number(sub.project_id), submittal_id: sub.id, category: d.cat, manufacturer: F.manufacturer.trim(), product: F.product.trim(), color: F.color.trim(),
+      applies_to: F.applies_to.trim() || where.join('; '), conditions: F.conditions.trim(), swatch: F.swatch || null }).select('id');
+    if (!r.error) made = r.data[0].id;
+    return r;
+  });
+  if (!ok) return;
+  var ids = F.ids; _sel.mf = null;
+  // If this second step fails the new line is there to pick, and the toast says so.
+  if (!await _selMateSet(ids, F.k, made)) showToast('The ' + d.t.toLowerCase() + ' was added. Pick it for each selection.', 'error');
 }
 
 // ═══ 1. The card on the submittal ═════════════════════════════════════
@@ -16037,7 +16227,7 @@ async function renderSubmittalSelections() {
   var card = g('esb-selections-card'); if (!card) return;
   var r = _editSubmittalId ? getSubmittal(_editSubmittalId) : null;
   if (!r || !hasRead('view-selections')) { card.style.display = 'none'; return; }
-  if (_sel.cardFor !== String(r.id)) { _sel.cardFor = String(r.id); _sel.form = null; _sel.reasonOn = null; selMsg(''); }
+  if (_sel.cardFor !== String(r.id)) { _sel.cardFor = String(r.id); _sel.form = null; _sel.mf = null; _sel.reasonOn = null; selMsg(''); }
   card.style.display = '';
   if (_sel.ok && String(_sel.pid) === String(r.projectId) && selSub(r.id)) selPaintCard();
   else g('esb-selections-section').innerHTML = '<div style="color:#888;font-size:13px">Loading selections\u2026</div>';
@@ -16095,8 +16285,13 @@ function selPaintCard() {
         ? '<button type="button" class="btn btn-sm" title="The field has acknowledged this line, so it stays on record and a new one takes its place" onclick="selReplace(' + x.id + ')">Replace</button> <button type="button" class="btn btn-sm" onclick="selEnd(' + x.id + ')">End use</button>'
         : '<button type="button" class="btn btn-sm" onclick="selEdit(' + x.id + ')">Edit</button> ' +
           (String(x.submittal_id) === String(sub.id) ? '<button type="button" class="btn btn-sm" style="color:#A32D2D" onclick="selRemove(' + x.id + ')">Remove</button>' : '')) + '</td></tr>';
+    // SELECT2: what goes with it
+    if (selKind(x) === 'unit') h += '<tr><td colspan="7" style="padding:0 8px 12px;border-top:none"><div style="display:flex;gap:10px 26px;flex-wrap:wrap;background:#F7F7F9;border-radius:8px;padding:10px 12px">' +
+      SEL_MATES.map(function(d){ return '<div style="min-width:210px"><div style="font-size:11px;font-weight:700;color:#5A607A;margin-bottom:4px">' + d.t + '</div>' + selMateCell(x, d, edit) + '</div>'; }).join('') + '</div></td></tr>';
+    else if (selUsedWith(x).length) h += '<tr><td colspan="7" style="padding:0 8px 10px;border-top:none;font-size:12px;color:#5A607A">Goes with ' + subEsc(selUsedWith(x).map(selName).join(', ')) + '</td></tr>';
   });
   h += '</tbody></table></div>';
+  if (edit && _sel.mf) h += '<div style="height:12px"></div>' + selMatePanel();   // SELECT2
   if (edit) h += selFormHtml(sub);
 
   if (edit) {
@@ -16160,7 +16355,7 @@ async function _selWriteNow(fn) {
   } catch (e) { showToast('Not saved: ' + (e.message || e), 'error'); }
   _sel.busy = false;
   await selLoad(_sel.pid);
-  selPaintCard();
+  selRepaint();   // SELECT2: the project's Selections tab writes too
   return ok;
 }
 function _selRow(id) { return _sel.rows.filter(function(x){ return String(x.id) === String(id); })[0]; }
@@ -16173,7 +16368,10 @@ async function selSaveLine() {
   var d = { category: cat, manufacturer: F.manufacturer.trim(), product: F.product.trim(), color: F.color.trim(), applies_to: F.applies_to.trim(), conditions: F.conditions.trim(), swatch: F.swatch || null, material_submittal_id: F.material_submittal_id };
   var ok = await _selWrite(function(){
     if (F.id) return _selUpdate({ id: F.id, updated_at: F.stamp }, d);
-    return supabaseClient.from('kmi_selections').insert(Object.assign({ project_id: Number(sub.project_id), submittal_id: sub.id, replaces_id: F.replaces_id ? Number(F.replaces_id) : null }, d)).select('id');
+    // SELECT2: a line that takes over from another keeps its mortar and sealant.
+    var was = F.replaces_id ? _selRow(F.replaces_id) : null, mates = {};
+    if (was && selKind(was) === 'unit' && selKind(d) === 'unit') ['mortar_id', 'mortar_none', 'sealant_id', 'sealant_none'].forEach(function(k){ mates[k] = was[k] == null ? null : was[k]; });
+    return supabaseClient.from('kmi_selections').insert(Object.assign({ project_id: Number(sub.project_id), submittal_id: sub.id, replaces_id: F.replaces_id ? Number(F.replaces_id) : null }, mates, d)).select('id');
   });
   if (ok) { _sel.form = null; selMsg(''); selPaintCard(); showToast(F.id ? 'Selection saved' : 'Selection added', 'success'); }
 }
@@ -16188,12 +16386,16 @@ function selReplace(id) {
   selPaintCard();
   var c = g('sel-color'); if (c) c.focus();
 }
+function _selUseWarn(x) {   // SELECT2
+  var n = selUsedWith(x).length;
+  return n ? '\n\n' + n + ' selection' + (n === 1 ? ' uses it and goes' : 's use it and go') + ' back to not picked.' : '';
+}
 function selRemove(id) {
-  var x = _selRow(id); if (!x || !confirm('Remove "' + x.category + (x.color ? ' \u2014 ' + x.color : '') + '"? Nobody in the field has acknowledged it.')) return;
+  var x = _selRow(id); if (!x || !confirm('Remove "' + x.category + (x.color ? ' \u2014 ' + x.color : '') + '"? Nobody in the field has acknowledged it.' + _selUseWarn(x))) return;
   _selWrite(function(){ return supabaseClient.from('kmi_selections').delete().eq('id', id).select('id'); });
 }
 function selEnd(id) {
-  var x = _selRow(id); if (!x || !confirm('End use of "' + x.category + (x.color ? ' \u2014 ' + x.color : '') + '" with nothing in its place? It stays on record as superseded.')) return;
+  var x = _selRow(id); if (!x || !confirm('End use of "' + x.category + (x.color ? ' \u2014 ' + x.color : '') + '" with nothing in its place? It stays on record as superseded.' + _selUseWarn(x))) return;
   _selWrite(function(){ return _selUpdate(x, { superseded_at: new Date().toISOString(), superseded_on_submittal_id: _editSubmittalId }); });
 }
 function selDecide(id, k) {
@@ -16261,10 +16463,11 @@ function selOpenProject(pid) { editProject(pid, 'submittals'); if (_npActiveTab 
 // What waits for this person, on the sub tab: to acknowledge, or to enter.
 function selTabCount() {
   var el = g('nprj-sel-n'); if (!el || !_sel.ok || String(_sel.pid) !== String(_editProjectId)) return;
-  var ack = selCanAck(getProj(_sel.pid)) ? _sel.rows.filter(function(x){ return selLive(x) && !selMine(x); }).length : 0;
-  var miss = selCanEdit() ? selMissing().length : 0, n = ack + miss;
+  var ack = selCanAck(getProj(_sel.pid)) ? selDue().length : 0;
+  var miss = selCanEdit() ? selMissing().length : 0;
+  var open = selCanEdit() ? selUnits().filter(function(x){ return selMateOpen(x, 'mortar') || selMateOpen(x, 'sealant'); }).length : 0, n = ack + miss + open;   // SELECT2
   el.innerHTML = n ? '<span style="background:var(--ac);color:var(--kmi);border-radius:100px;padding:1px 7px;font-size:11px;font-weight:700" title="' +
-    [ack ? ack + ' to acknowledge' : '', miss ? miss + ' approved sample submittal' + (miss === 1 ? '' : 's') + ' with no selection' : ''].filter(Boolean).join(', ') + '">' + n + '</span>' : '';
+    [ack ? ack + ' to acknowledge' : '', miss ? miss + ' approved sample submittal' + (miss === 1 ? '' : 's') + ' with no selection' : '', open ? open + ' still need' + (open === 1 ? 's' : '') + ' a mortar or joint sealant' : ''].filter(Boolean).join(', ') + '">' + n + '</span>' : '';
 }
 async function renderProjectSelections() {
   var el = g('nprj-selections-section'); if (!el) return;
@@ -16286,6 +16489,7 @@ function selPaintProject() {
   var miss = edit ? selMissing() : [];
   if (miss.length) h += '<div style="background:#FFF6E0;border:1px solid #E3C77A;border-radius:8px;padding:11px 14px;font-size:13px;margin-bottom:12px"><strong>' + miss.length + ' approved sample submittal' + (miss.length === 1 ? ' has' : 's have') + ' no selection entered.</strong> ' +
     miss.map(function(b){ return '<a href="javascript:void(0)" onclick="subEditForProject(' + b.id + ',' + b.project_id + ')" style="color:var(--kmi);font-weight:600">' + subEsc(selSubNo(b)) + '</a> ' + subEsc(b.item_name || ''); }).join(' \u00b7 ') + '</div>';
+  if (edit) h += selMateBar() + selMatePanel();   // SELECT2
   var cats = []; all.forEach(function(x){ if (cats.indexOf(x.category) < 0) cats.push(x.category); }); cats.sort();
   if (_sel.cat && cats.indexOf(_sel.cat) < 0) _sel.cat = '';
   h += '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px"><div style="display:flex;gap:6px;flex-wrap:wrap">' + [''].concat(cats).map(function(c, i){
@@ -16296,20 +16500,24 @@ function selPaintProject() {
   var rows = all.filter(function(x){ return (!_sel.cat || x.category === _sel.cat) && (_sel.showSup || !selSuperseded(x)); });
   rows.sort(function(a, b){ return a.category.localeCompare(b.category) || (selSuperseded(a) ? 0 : 1) - (selSuperseded(b) ? 0 : 1) || a.id - b.id; });
   if (!rows.length) { el.innerHTML = h + '<div class="card" style="color:#888;font-size:13px">' + (all.length ? 'Nothing matches.' : 'No approved selections on this job yet.' + (edit ? ' Open a sample submittal and fill in Approved selections.' : '')) + '</div>'; return; }
-  h += '<div class="card" style="padding:0;overflow-x:auto"><table style="width:100%;font-size:13px;min-width:900px"><thead style="background:#fafafa"><tr>' +
-    ['Material', 'Color', 'Manufacturer / product', 'Applies to', 'Source', 'Field acknowledged'].map(function(t){ return '<th style="padding:9px 11px;text-align:left">' + t + '</th>'; }).join('') + '</tr></thead><tbody>' +
-    rows.map(function(x){
-      var sup = selSuperseded(x), live = selLive(x), st = sup ? 'text-decoration:line-through;color:#6B6F80' : '', by = sup ? selReplacement(x).filter(selLive) : [];
-      var tag = sup ? '<div style="font-weight:500;font-size:11px;color:#8A2A2A">Superseded' + (by.length ? ', now ' + subEsc(by.map(function(n){ return n.color || n.category; }).join(', ')) : '') + '</div>'
-        : !live ? '<div style="font-weight:500;font-size:11px;color:#8A5300">Waiting on approval, field can\'t see it</div>'
-        : x.superseded_at ? '<div style="font-weight:500;font-size:11px;color:#8A5300">Ends when ' + subEsc(selSubNo(selSub(x.superseded_on_submittal_id))) + ' is approved</div>' : '';
-      return '<tr style="border-top:1px solid #eee;' + (sup ? 'background:#FAFAFA' : '') + '"><td style="padding:10px 11px;font-weight:600">' + subEsc(x.category) + tag + '</td>' +
-        '<td style="padding:10px 11px"><span style="display:flex;gap:8px;align-items:center">' + selSwatch(x, 20) + '<span style="' + st + '">' + subEsc(x.color || '\u2014') + '</span></span></td>' +
-        '<td style="padding:10px 11px;' + st + '">' + (selMaker(x) || '\u2014') + '</td>' +
-        '<td style="padding:10px 11px;' + st + '">' + subEsc(x.applies_to) + (x.conditions ? '<div style="font-size:12px;color:#5A607A">' + subEsc(x.conditions) + '</div>' : '') + '</td>' +
-        '<td style="padding:10px 11px">' + selSrcHtml(x) + '</td><td style="padding:10px 11px;font-size:12px">' + selAckHtml(x, crew) +
-        (live && can && !selMine(x) ? '<button type="button" class="btn btn-sm btn-p" style="margin-top:5px" onclick="selAck(' + x.id + ',this)">Acknowledge</button>' : '') + '</td></tr>';
-    }).join('') + '</tbody></table></div>';
+  // SELECT2: units first, each with its mortar and sealant; then the rest, with what they go with.
+  var th = function(cols){ return '<div class="card" style="padding:0;overflow-x:auto;margin-bottom:14px"><table style="width:100%;font-size:13px;min-width:980px"><thead style="background:#fafafa"><tr>' + cols.map(function(t){ return '<th style="padding:9px 11px;text-align:left">' + t + '</th>'; }).join('') + '</tr></thead><tbody>'; };
+  var line = function(x){
+    var sup = selSuperseded(x), live = selLive(x), unit = selKind(x) === 'unit', st = sup ? 'text-decoration:line-through;color:#6B6F80' : '', by = sup ? selReplacement(x).filter(selLive) : [];
+    var tag = sup ? '<div style="font-weight:500;font-size:11px;color:#8A2A2A">Superseded' + (by.length ? ', now ' + subEsc(by.map(function(n){ return n.color || n.category; }).join(', ')) : '') + '</div>'
+      : !live ? '<div style="font-weight:500;font-size:11px;color:#8A5300">Waiting on approval, field can\'t see it</div>'
+      : x.superseded_at ? '<div style="font-weight:500;font-size:11px;color:#8A5300">Ends when ' + subEsc(selSubNo(selSub(x.superseded_on_submittal_id))) + ' is approved</div>' : '';
+    var td = function(c, css){ return '<td style="padding:10px 11px;' + (css || '') + '">' + c + '</td>'; }, used = unit ? [] : selUsedWith(x);
+    return '<tr style="border-top:1px solid #eee;vertical-align:top;' + (sup ? 'background:#FAFAFA' : '') + '">' + td(subEsc(x.category) + tag, 'font-weight:600') +
+      td('<span style="display:flex;gap:8px;align-items:center">' + selSwatch(x, 20) + '<span><span style="' + st + '">' + subEsc(x.color || '\u2014') + '</span>' + (selMaker(x) ? '<div style="font-size:12px;color:#5A607A;' + st + '">' + selMaker(x) + '</div>' : '') + '</span></span>') +
+      td(subEsc(x.applies_to) + (x.conditions ? '<div style="font-size:12px;color:#5A607A">' + subEsc(x.conditions) + '</div>' : ''), st) +
+      (unit ? SEL_MATES.map(function(d){ return td(sup ? '\u2014' : selMateCell(x, d, edit)); }).join('')
+            : td(used.length ? used.map(function(u){ return '<div>' + subEsc(selName(u)) + '</div>'; }).join('') : '<span style="color:#999">\u2014</span>')) +
+      td(selSrcHtml(x)) + td(selAckHtml(x, crew) + (live && can && !selMine(x) ? '<button type="button" class="btn btn-sm btn-p" style="margin-top:5px" onclick="selAck(' + x.id + ',this)">Acknowledge</button>' : ''), 'font-size:12px') + '</tr>';
+  };
+  var un = rows.filter(function(x){ return selKind(x) === 'unit'; }), rest = rows.filter(function(x){ return selKind(x) !== 'unit'; });
+  if (un.length) h += th(['Material', 'Color', 'Applies to', 'Mortar', 'Joint sealant', 'Source', 'Field acknowledged']) + un.map(line).join('') + '</tbody></table></div>';
+  if (rest.length) h += th(['Material', 'Color', 'Applies to', 'Goes with', 'Source', 'Field acknowledged']) + rest.map(line).join('') + '</tbody></table></div>';
   el.innerHTML = h;
 }
 function selPickFilter(i) { _sel.cat = i < 0 ? '' : ((_sel.cats || [])[i] || ''); selPaintProject(); }
@@ -16327,24 +16535,44 @@ async function renderMobileSelections() {
   var pg = document.querySelector('.pg.active');
   if (pg && pg.id === 'pg-m-selections' && String(_mobileSelectedProjectId) === String(p.id)) selPaintMobile();
 }
+// SELECT2: the mortar and the sealant inside a unit's card. The field is told
+// who has it when there is no color to give, so nobody has to call and ask.
+function selMobMate(x, d) {
+  var m = selMate(x, d.k), l = m.st === 'line' ? m.line : null, was = l && l.replaces_id ? _selRow(l.replaces_id) : null, wait = m.st === 'unset' || m.st === 'ended' || m.st === 'pending';
+  var say = m.st === 'pending' ? 'Waiting on approval. The color shows here once it\'s approved.' : wait ? 'Not picked yet. The office is on it.'
+    : m.st === 'others' ? 'Not KMI\'s work. Another trade does it.' : d.k === 'mortar' ? 'No mortar here.' : 'None needed here.';
+  return '<div style="display:flex;gap:12px;align-items:' + (l ? 'flex-start' : 'center') + ';border-top:1px solid #ECEDF1;margin-top:10px;padding-top:10px">' + (l ? selSwatch(l, 32) : '<span style="flex:none;width:32px;text-align:center;font-size:17px;color:' + (wait ? '#8A5300' : '#9AA0B4') + '" aria-hidden="true">' + (wait ? '\u23f3' : '\u2013') + '</span>') +
+    '<div style="min-width:0"><div style="font-size:11px;font-weight:700;color:#4A4F63;text-transform:uppercase;letter-spacing:.4px">' + d.t + '</div>' +
+    (l ? '<div style="font-size:15px;font-weight:700;color:var(--kmi);overflow-wrap:anywhere">' + subEsc(l.color || l.product || l.category) + '</div><div style="font-size:13px;color:#5A607A">' + selMaker(l) + '</div>' + (l.conditions ? '<div style="font-size:13px;margin-top:2px"><strong>Notes:</strong> ' + subEsc(l.conditions) + '</div>' : '') +
+        (was && selSuperseded(was) && was.color && was.color !== l.color ? '<div style="font-size:13px;color:#8A2A2A;font-weight:600;margin-top:2px">Don\'t use ' + subEsc(was.color) + ' any more.</div>' : '')
+      : '<div style="font-size:14px;color:' + (wait ? '#8A5300' : '#4A4F63') + '">' + say + '</div>') + '</div></div>';
+}
 function selPaintMobile() {
   var body = g('m-sel-body'); if (!body) return;
   if (!_sel.ok) { body.innerHTML = '<div class="mob-list-empty">Selections couldn\'t be loaded. Check the connection.<br><button class="btn" style="margin-top:12px;min-height:44px" onclick="renderMobileSelections()">Try again</button></div>'; return; }
-  var can = selCanAck(getProj(_sel.pid)), live = _sel.rows.filter(selLive), todo = can ? live.filter(function(x){ return !selMine(x); }) : [], h = '';
+  var can = selCanAck(getProj(_sel.pid)), cards = selCards(), live = cards.main, todo = can ? selDue() : [], h = '';
   if (!live.length) h += '<div class="mob-list-empty">No approved selections on this job yet.</div>';
   if (todo.length) h += '<div style="background:#FFF6E0;border:1px solid #E3C77A;border-radius:10px;padding:10px 14px;font-size:14px;color:#5C4410;margin-bottom:10px"><strong>' + todo.length + ' to acknowledge</strong></div>';
   live.sort(function(a, b){ return (todo.indexOf(a) < 0 ? 1 : 0) - (todo.indexOf(b) < 0 ? 1 : 0) || a.category.localeCompare(b.category) || a.id - b.id; });
   live.forEach(function(x){
     var mine = selMine(x), due = can && !mine, was = x.replaces_id ? _selRow(x.replaces_id) : null, src = selSource(x);
+    var before = due && _currentUser ? selSeen(x, _currentUser.id).ack : null;   // seen it, but not what changed on it
     h += '<div style="background:#fff;border:1px solid ' + (due ? 'var(--ac)' : '#E2E3E8') + ';border-radius:12px;padding:13px;margin-bottom:10px"><div style="display:flex;gap:12px;align-items:center">' + selSwatch(x, 44) +
       '<div style="min-width:0"><div style="font-size:11px;font-weight:700;color:#4A4F63;text-transform:uppercase;letter-spacing:.4px">' + subEsc(x.category) + '</div><div style="font-size:17px;font-weight:700;color:var(--kmi);overflow-wrap:anywhere">' + subEsc(x.color || x.product || x.category) + '</div>' +
       '<div style="font-size:13px;color:#5A607A">' + selMaker(x) + '</div></div></div>' +
       '<div style="font-size:14px;background:#F3F4F9;border-radius:8px;padding:9px 11px;margin-top:10px"><strong>Where:</strong> ' + subEsc(x.applies_to) + (x.conditions ? '<div style="margin-top:4px"><strong>Notes:</strong> ' + subEsc(x.conditions) + '</div>' : '') + '</div>' +
       (was && selSuperseded(was) ? '<div style="font-size:13px;color:#8A2A2A;font-weight:600;margin-top:8px">Replaces ' + subEsc(was.color || was.category) + (was.color && was.color !== x.color ? '. Don\'t use ' + subEsc(was.color) + (was.applies_to !== x.applies_to ? ' for ' + subEsc(was.applies_to) : ' here') : '') + '.</div>' : '') +
-      '<div style="font-size:12px;color:#777;margin-top:8px">Submittal ' + subEsc(selSubNo(src)) + (src && src.response_date ? ', approved ' + ocoFmtDate(src.response_date) : '') + '</div>' +
+      (selKind(x) === 'unit' ? SEL_MATES.map(function(d){ return selMobMate(x, d); }).join('') : '') +
+      '<div style="font-size:12px;color:#777;margin-top:10px">Submittal ' + subEsc(selSubNo(src)) + (src && src.response_date ? ', approved ' + ocoFmtDate(src.response_date) : '') + '</div>' +
+      (before ? '<div style="font-size:13px;color:#8A5300;font-weight:600;margin-top:8px">The mortar or joint sealant is new since you acknowledged this.</div>' : '') +
       (due ? '<button type="button" onclick="selAck(' + x.id + ',this)" style="font:inherit;font-size:16px;font-weight:600;width:100%;min-height:48px;margin-top:10px;border-radius:10px;border:none;background:var(--kmi);color:#fff">Acknowledge</button>' : '') +
       (mine ? '<div style="font-size:13px;color:#1F4D2A;font-weight:600;margin-top:8px">\u2713 You acknowledged ' + _selWhen(mine.acked_at, true) + '</div>' : '') + '</div>';
   });
+  // Every mortar and sealant once more, with where it goes, for a job with several.
+  if (cards.shared.length) h += '<div class="mob-section-hdr">Mortar and joint sealant <span class="mob-section-hdr-count">' + cards.shared.length + '</span></div>' + cards.shared.sort(function(a, b){ return selKind(a).localeCompare(selKind(b)) || a.id - b.id; }).map(function(m){
+    var src = selSource(m);
+    return '<div style="background:#fff;border:1px solid #E2E3E8;border-radius:10px;padding:11px 13px;margin-bottom:8px;display:flex;gap:12px;align-items:flex-start">' + selSwatch(m, 32) + '<div style="min-width:0;font-size:13px"><div style="font-weight:700;color:var(--kmi)">' + subEsc(m.category + (m.color ? ' \u2014 ' + m.color : '')) + '</div><div style="color:#5A607A">' + selMaker(m) + '</div>' +
+      '<div style="margin-top:3px"><strong>Goes with:</strong> ' + subEsc(selUsedWith(m).filter(selLive).map(selName).join(', ')) + '</div><div><strong>Where:</strong> ' + subEsc(m.applies_to) + '</div><div style="font-size:12px;color:#777;margin-top:3px">Submittal ' + subEsc(selSubNo(src)) + (src && src.response_date ? ', approved ' + ocoFmtDate(src.response_date) : '') + '</div></div></div>'; }).join('');
   var old = _sel.rows.filter(selSuperseded);
   if (old.length) h += '<div class="mob-section-hdr">No longer used <span class="mob-section-hdr-count">' + old.length + '</span></div>' + old.map(function(x){
     return '<div style="background:#FAFAFA;border:1px solid #E2E3E8;border-radius:10px;padding:10px 13px;margin-bottom:8px;font-size:13px;color:#6B6F80;text-decoration:line-through">' + subEsc(x.category + (x.color ? ' \u2014 ' + x.color : '')) + ' \u00b7 ' + subEsc(x.applies_to) + '</div>'; }).join('');
@@ -16364,7 +16592,7 @@ function selMobTabs(id, pid, on) {
 async function selMobileCount(pid) {
   var p = getProj(pid);
   if (!g('m-pd-sel') || !hasRead('view-selections') || !selCanAck(p) || !await selLoad(pid)) return;
-  var el = g('m-pd-sel'), n = _sel.rows.filter(function(x){ return selLive(x) && !selMine(x); }).length;
+  var el = g('m-pd-sel'), n = selDue().length;
   if (!el || String(_mobileSelectedProjectId) !== String(pid)) return;
   el.innerHTML = !n ? '' : '<button type="button" onclick="mobOpenSelectionsForProject(' + pid + ')" style="font:inherit;font-size:14px;font-weight:600;width:100%;min-height:48px;margin:12px 0 0;padding:10px 14px;border-radius:10px;border:1px solid #E3C77A;background:#FFF6E0;color:#5C4410;text-align:left">' +
     n + ' approved selection' + (n === 1 ? '' : 's') + ' to acknowledge \u203a</button>';
@@ -71964,7 +72192,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-30-MERGEHRS1';   // MERGEHRS1: hours and units logged on estimate lines that were combined later count on the combined line, was 2026-12-30-CORADD1
+var KMI_BUILD = '2026-12-30-SELECT2';   // SELECT2: each masonry selection says its mortar and joint sealant, was 2026-12-30-MERGEHRS1
 
 var _kmiSessionId = (function(){
   try {
