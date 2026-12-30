@@ -63543,7 +63543,8 @@ function _prodWeekCompute(p, weekStart) {
   var fRate = _prodCostRate(p,'Foreman'), mRate = _prodCostRate(p,'Mason'), lRate = _prodCostRate(p,'Laborer'), pRate = _prodCostRate(p,'PCC');   // PCC1
   var weekEnd = _prodAddDays(weekStart, 6);
   var days = {}, notes = [], lines = [];
-  var tot = { f:0, m:0, p:0, l:0, hrs:0, act:0, earn:0, prodAct:0, fieldAct:0 }, anyProd = false;   // PAGEFIX8
+  var tot = { f:0, m:0, p:0, l:0, hrs:0, act:0, earn:0, prodAct:0, fieldAct:0, tmAct:0 }, anyProd = false;   // PAGEFIX8
+  var tmMap = _prodTmLineMap(est, _prodTmSources(p, weekEnd));   // TMPROD1
   (db.prodWeekly || []).forEach(function(r){
     if (String(r.projectId) !== String(p.id)) return;
     var dd = String(r.weekEnding || '');
@@ -63573,14 +63574,15 @@ function _prodWeekCompute(p, weekStart) {
     var actMdu = (isProd && perUnit>0) ? (mdc/perUnit) : null;
     var earn = (isProd && estU>0) ? estD * (w.units/estU) : 0;
     var dM = (actMdu != null && estMdu>0) ? (actMdu - estMdu) : null;
-    lines.push({ name:l.itemName, isProd:isProd,
+    lines.push({ name:l.itemName, isProd:isProd, isTm:!!tmMap[l.id],
       units: isProd ? w.units : null, unitLabel: l.unitLabel || '',
       f:w.f, m:w.m, p:w.p, l:w.l, hrs:hrs,
       actMdu:actMdu, estMdu: estMdu>0 ? estMdu : null,
       dMdu:dM, dPct: (dM != null && estMdu>0) ? (dM/estMdu*100) : null,
       act:act, earn:earn });
     tot.f+=w.f; tot.m+=w.m; tot.p+=w.p; tot.l+=w.l; tot.hrs+=hrs; tot.act+=act; tot.earn+=earn;
-    if (isProd) { tot.prodAct += act; anyProd = true; } else tot.fieldAct += act;   // PAGEFIX8
+    if (isProd) { tot.prodAct += act; anyProd = true; }   // PAGEFIX8
+    else if (tmMap[l.id]) tot.tmAct += act; else tot.fieldAct += act;   // TMPROD1
   });
   var pctBefore = _prodTrackingCompute(p, _prodAddDays(weekStart,-1)).pctCompleteLabor;
   var pctAfter  = _prodTrackingCompute(p, weekEnd).pctCompleteLabor;
@@ -63633,7 +63635,7 @@ function _prodWeekBandHtml(p, weekStart) {
       : ((Number(r.units)||0).toLocaleString() + (r.unitLabel ? (' <span style="font-size:11px;color:#A99A6D">' + _prodEsc(r.unitLabel) + '</span>') : ''));
     function c(v){ return '<td style="text-align:right;padding:6px 8px;border-bottom:1px solid #F2EAD7">' + v + '</td>'; }
     return '<tr><td style="padding:6px 8px 6px 0;border-bottom:1px solid #F2EAD7">' + _prodEsc(r.name) +
-      (r.isProd ? '' : ' <span style="font-size:11px;color:#A99A6D">field labor</span>') + '</td>' +
+      (r.isProd ? '' : ' <span style="font-size:11px;color:#A99A6D">' + (r.isTm ? 'T&amp;M' : 'field labor') + '</span>') + '</td>' +
       c(uc) + c((Number(r.hrs)||0).toLocaleString()) +
       c(r.actMdu == null ? '<span style="color:#B3B7C2">\u2014</span>' : n1(r.actMdu)) +
       c(r.estMdu == null ? '<span style="color:#B3B7C2">\u2014</span>' : n1(r.estMdu)) +
@@ -63657,6 +63659,7 @@ function _prodWeekBandHtml(p, weekStart) {
       stat(money(W.tot.prodAct), 'production labor') +
       stat(vr === null ? '\u2014' : (vr >= 0 ? '+' : '\u2212') + money(Math.abs(vr)).replace('-',''), 'production variance', vcol) +
       (W.tot.fieldAct ? stat(money(W.tot.fieldAct), 'field labor') : '') +   // PAGEFIX8
+      (W.tot.tmAct ? stat(money(W.tot.tmAct), 'T&amp;M labor') : '') +   // TMPROD1
       stat((W.pctBefore*100).toFixed(1) + ' \u2192 ' + (W.pctAfter*100).toFixed(1) + '%',
            'complete \u00b7 ' + ((W.pctAfter-W.pctBefore) >= 0 ? '+' : '\u2212') + Math.abs((W.pctAfter-W.pctBefore)*100).toFixed(1) + ' pts this week') +
     '</div>' +
@@ -63667,6 +63670,145 @@ function _prodWeekBandHtml(p, weekStart) {
       }).join('') +
     '</tr></thead><tbody>' + rows + '</tbody></table>' + noteHtml + '</div>';
 }
+// ═══ T&M IN PRODUCTION TRACKING (TMPROD1) ═══════════════════════════════
+// T&M work has no units, so on a field line it could only ever earn $0 and
+// showed as a loss. It now sits in its own section, apart from contract work:
+//   Estimated = the hours on signed T&M tickets, by trade, plus the hours typed
+//               on approved T&M change orders that have no ticket attached,
+//               at the same cost rates actual labor is priced at.
+//   Earned    = the same, up to what is booked to T&M here. Ticketed hours that
+//               were booked somewhere else, or never, can't show as a gain.
+//   Variance  = earned - actual: hours worked with nothing to bill them on.
+// Premium time is left out: those hours are already on the base lines.
+// Nothing here is stored, and none of it moves the contract % complete.
+function _prodTmIsLine(l) {
+  if (!l || l.lineType !== 'field_dollar') return false;
+  return /^\s*t\s*&\s*m\b/i.test(_prodCategoryName(l.categoryId)) || /^\s*t\s*&\s*m\b/i.test(l.itemName || '');
+}
+// Which day a ticket counts from. A date still to come, or more than a year
+// before the ticket was made, is a typing mistake: use the day it was made.
+function _prodTmDate(day, createdAt) {
+  var d = String(day || '').slice(0, 10), c = String(createdAt || '').slice(0, 10);
+  if (!d) return c;
+  if (!c) return d;
+  var yearBefore = (Number(c.slice(0, 4)) - 1) + c.slice(4);
+  return (d > _prodDateStr(new Date()) || d < yearBefore) ? c : d;
+}
+// Premium time bills only the extra pay on hours that are already booked. The
+// change order's type says so; before there is one, the ticket's own words do.
+function _prodTmIsPremium(t, cor) {
+  if (cor) return cor.corType === 'Premium Time OT' || cor.corType === 'Premium Time DT';
+  var h = tmLaborTotals(t), d = String(t.workDescription || '');
+  return /\bpremium\b/i.test(d) || (!h.st && /over\s*-?time|double\s*-?time/i.test(d));
+}
+function _prodTmAddRow(o, cls, hrs) {
+  var c = String(cls || '').toLowerCase();
+  if (!hrs) return;
+  if (/foreman/.test(c)) o.f += hrs;
+  else if (/pcc|pointer|caulk/.test(c)) o.p += hrs;
+  else if (/labor/.test(c)) o.l += hrs;
+  else if (/mason|journeyman|bricklayer/.test(c)) o.m += hrs;
+  else if (!/truck/.test(c)) o.x += hrs;            // no trade on the row: can't be priced
+}
+// Everything that can cover T&M hours on this job, through asOf.
+function _prodTmSources(p, asOf) {
+  var out = { rows: [], f: 0, m: 0, p: 0, l: 0, x: 0, winter: false, tickets: 0, corCount: 0, left: {} };
+  function leave(key, hrs) { var b = out.left[key] || (out.left[key] = { n: 0, h: 0 }); b.n++; b.h += hrs; }
+  function take(row) {
+    out.rows.push(row);
+    ['f','m','p','l','x'].forEach(function(k){ out[k] += row[k]; });
+    if (row.x) leave('notrade', row.x);
+  }
+  var signed = { 'Signed': 1, 'Signed (Uploaded)': 1, 'Approved by KMI PM': 1 };
+  (db.tmTickets || []).forEach(function(t){
+    if (String(t.projectId) !== String(p.id)) return;
+    var st = t.status || 'Draft', day = _prodTmDate(t.ticketDate, t.createdAt), h = tmLaborTotals(t), hrs = h.st + h.ot + h.dt;
+    if (st === 'Voided' || !hrs || (asOf && day > asOf)) return;
+    if (!signed[st]) return leave(st === 'Draft' ? 'draft' : (/^Rejected/.test(st) ? 'rejected' : 'unsigned'), hrs);
+    var cor = t.corId ? ((db.cors || []).find(function(c){ return String(c.id) === String(t.corId); }) || null) : null;
+    if (!cor || cor.status === 'Voided') cor = corTicketClaimedBy(t.id);
+    if (_prodTmIsPremium(t, cor)) return leave('premium', hrs);
+    if (cor && cor.status === 'Rejected') return leave('corRejected', hrs);
+    var o = { kind: 'ticket', no: t.ticketNumber || '', day: day, desc: String(t.workDescription || ''), f: 0, m: 0, p: 0, l: 0, x: 0 };
+    (t.laborRows || []).forEach(function(q){ _prodTmAddRow(o, q.classification, (Number(q.stHours)||0) + (Number(q.otHours)||0) + (Number(q.dtHours)||0)); });
+    out.tickets++;
+    if (/\bwinter\b/i.test(o.desc)) out.winter = true;
+    take(o);
+  });
+  (db.cors || []).forEach(function(c){
+    if (String(c.projectId) !== String(p.id)) return;
+    if (c.corType !== 'T&M' && c.corType !== 'Overtime' && c.corType !== 'Double Time') return;
+    if ((c.rolledUpTicketIds || []).length) return;                        // its tickets are counted above
+    if (c.status !== 'Approved' && c.status !== 'Pending') return;
+    var day = _prodTmDate(c.corDate, c.createdAt);
+    if (asOf && day > asOf) return;
+    var o = { kind: 'cor', no: 'COR ' + (c.corNumber || ''), day: day, desc: String(c.description || ''), f: 0, m: 0, p: 0, l: 0, x: 0 };
+    (c.manualLaborRows || []).forEach(function(q){ _prodTmAddRow(o, q.classification, Number(q.hours) || 0); });
+    var hrs = o.f + o.m + o.p + o.l + o.x;
+    if (!(hrs > 0)) return;
+    if (c.status === 'Pending') return leave('corPending', hrs);
+    out.corCount++;
+    take(o);
+  });
+  out.rows.sort(function(a, b){ return a.day < b.day ? -1 : (a.day > b.day ? 1 : (a.no < b.no ? -1 : 1)); });
+  return out;
+}
+// The estimate lines whose hours belong in the T&M section: the T&M Work
+// category, and a Winter Protection line once the job has a signed winter
+// ticket, as long as nobody typed contract dollars on that line.
+function _prodTmLineMap(est, src) {
+  var map = {};
+  (est.lines || []).forEach(function(l){
+    if (_prodTmIsLine(l)) map[l.id] = true;
+    else if (src.winter && l.lineType === 'field_dollar' && !(Number(l.amount) > 0) && /\bwinter\b/i.test(l.itemName || '')) map[l.id] = true;
+  });
+  return map;
+}
+function _prodTmHrs(o) { return o.f + o.m + o.p + o.l; }
+var _PROD_TM_LEFT = {
+  premium:     ['premium time ticket', 'already on the base lines'],
+  unsigned:    ['ticket', 'waiting for a signature'],
+  draft:       ['draft ticket', ''],
+  rejected:    ['ticket', 'rejected by the customer'],
+  corRejected: ['ticket', 'on a rejected change order'],
+  corPending:  ['pending T&M change order', 'hours typed in, no ticket attached'],
+  notrade:     ['ticket', 'with hours that have no trade']
+};
+// "Not counted: ..." in plain text, for the screen and the PDF.
+function _prodTmLeftText(T) {
+  var out = [];
+  Object.keys(_PROD_TM_LEFT).forEach(function(k){
+    var b = T.src.left[k], w = _PROD_TM_LEFT[k]; if (!b) return;
+    out.push(b.n + ' ' + w[0] + (b.n === 1 ? '' : 's') + ' (' + (Math.round(b.h * 100) / 100).toLocaleString() + ' hrs' + (w[1] ? ', ' + w[1] : '') + ')');
+  });
+  return out.length ? 'Not counted: ' + out.join('; ') + '.' : '';
+}
+// The rows both the screen and the PDF draw: label, hours by trade, dollars.
+function _prodTmTableRows(T) {
+  var rows = [], src = T.src;
+  function sum(kind) {
+    var o = { f: 0, m: 0, p: 0, l: 0 };
+    src.rows.forEach(function(q){ if (q.kind === kind) ['f','m','p','l'].forEach(function(k){ o[k] += q[k]; }); });
+    return o;
+  }
+  if (src.tickets || !src.corCount) { var a = sum('ticket'); rows.push({ t: 'Signed tickets' + (src.tickets ? ' (' + src.tickets + ')' : ', none yet'), h: a, d: T.cost(a) }); }
+  if (src.corCount) { var b = sum('cor'); rows.push({ t: 'Approved change orders with no ticket (' + src.corCount + ')', h: b, d: T.cost(b) }); }
+  T.lines.forEach(function(q){ if (_prodTmHrs(q)) rows.push({ t: 'Booked to ' + q.name, h: q, d: q.act }); });
+  if (!T.lines.some(_prodTmHrs)) rows.push({ t: 'Booked to T&M', h: { f: 0, m: 0, p: 0, l: 0 }, d: 0 });
+  if (T.byTicket) {
+    var x = {}; ['f','m','p','l'].forEach(function(k){ x[k] = Math.round((T.booked[k] - src[k]) * 100) / 100; });
+    rows.push({ t: 'Difference', h: x, d: T.act - T.est, diff: true });
+  }
+  return rows;
+}
+// One sentence on what the difference means.
+function _prodTmGapText(T) {
+  var gap = Math.round((_prodTmHrs(T.booked) - _prodTmHrs(T.src)) * 100) / 100;
+  if (gap > 0) return gap.toLocaleString() + ' hrs booked to T&M are not on a signed ticket or an approved change order.';
+  if (gap < 0) return Math.abs(gap).toLocaleString() + ' ticketed hrs are not booked to T&M here. They may be on another line, or not entered. They earn once they are booked to T&M.';
+  return 'Every hour booked to T&M is covered.';
+}
+
 // Shared compute for the tracking report (screen + PDF use identical math).
 function _prodTrackingCompute(p, asOf) {
   var est = _prodEnsureEstimate(p);
@@ -63682,10 +63824,20 @@ function _prodTrackingCompute(p, asOf) {
   var catMap = {};            // catId -> { direct, estU, jtdU, prodDirect, prodEarn }  (PCTLW1)
   var generalLabor = 0;
   function _catBucket(id){ return catMap[id] || (catMap[id] = { direct:0, estU:0, jtdU:0, prodDirect:0, prodEarn:0 }); }
+  // TMPROD1: T&M is kept apart from contract work, see _prodTmSources.
+  var tmSrc = _prodTmSources(p, asOf), tmMap = _prodTmLineMap(est, tmSrc);
+  var tm = { src:tmSrc, lines:[], booked:{ f:0, m:0, p:0, l:0 }, typed:0, typedAmt:0, est:0, earn:0, act:0, varv:0,
+             cost:function(o){ return o.f*fRate + o.m*mRate + o.p*pRate + o.l*lRate; } };
   (est.lines || []).forEach(function(l){
     var jtd = _prodJtdForLine(p.id, l.id, asOf);
     var est$ = estLineDollars(l);
     var act = jtd.f*fRate + jtd.m*mRate + jtd.p*pRate + jtd.l*lRate;   // PCC1
+    if (tmMap[l.id]) {   // TMPROD1
+      tm.lines.push({ name:l.itemName, f:jtd.f, m:jtd.m, p:jtd.p, l:jtd.l, act:act });
+      ['f','m','p','l'].forEach(function(k){ tm.booked[k] += jtd[k]; });
+      tm.act += act; tm.typed += est$; tm.typedAmt += Number(l.amount) || 0;
+      return;
+    }
     var effCat = l.categoryId || generalId;
     var isGen = (generalId != null && String(effCat) === String(generalId));
     if (l.lineType === 'production') {
@@ -63705,7 +63857,15 @@ function _prodTrackingCompute(p, asOf) {
       if (isGen) { generalLabor += est$; } else { _catBucket(effCat).direct += est$; }
     }
   });
-  var totEst = s.est + f.est, totAct = s.act + f.act;
+  // TMPROD1: tickets replace a dollar amount typed on the T&M line, never add to it.
+  // Change orders alone don't open the section: with nothing booked to T&M their
+  // hours went to the contract lines.
+  tm.byTicket = tmSrc.tickets > 0 || (tmSrc.rows.length > 0 && _prodTmHrs(tm.booked) !== 0);
+  tm.est = tm.byTicket ? tm.cost(tmSrc) : tm.typed;
+  tm.earn = Math.min(tm.est, Math.max(tm.act, 0));
+  tm.varv = tm.earn - tm.act;
+  tm.show = tm.byTicket || _prodTmHrs(tm.booked) !== 0 || tm.act !== 0 || tm.typed > 0;
+  var totEst = s.est + f.est, totAct = s.act + f.act;   // contract work only; T&M joins after the % is set
   // Category-based % complete (Phase 4b): General labor distributed across the
   // real categories by direct-labor share; category % from its unit items,
   // each weighted by its own est labor $ (PCTLW1, so mixed units don't skew it); the
@@ -63743,8 +63903,9 @@ function _prodTrackingCompute(p, asOf) {
   });
   // Totals now treat field labor on an earned basis too.
   var totEarned = s.earn + f.earn;
+  totEst += tm.est; totAct += tm.act; totEarned += tm.earn;   // TMPROD1
   var totVar = totEarned - totAct;
-  return { prod:prod, field:field, prodTot:s, fieldTot:f, mdc:mdc, defCrew:defCrew,
+  return { prod:prod, field:field, tm:tm, prodTot:s, fieldTot:f, mdc:mdc, defCrew:defCrew,
     totEst:totEst, totAct:totAct, totEarned:totEarned, totVar:totVar,
     unitsPct: s.estU>0 ? s.jtdU/s.estU : 0,
     categories:categories, generalLabor:generalLabor, catLaborSum:catLaborSum,
@@ -65058,7 +65219,7 @@ function renderProdTrackingView() {
   var metrics =
     '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px">' +
       metric('% Complete', pc(C.pctCompleteLabor), n(sJtdU) + ' of ' + n(sEstU) + ' units \u00b7 labor-weighted', 'var(--kmi)', _dPctHtml) +
-      metric('Est. labor (full job)', fmtC(totEst), 'earned to date ' + fmtC(totEarned), 'var(--kmi)', _trkLine('+' + fmtC(totEarned - Cp.totEarned) + ' earned this week', FLAT)) +
+      metric('Est. labor (full job)', fmtC(totEst), 'earned to date ' + fmtC(totEarned) + (C.tm.est ? ', T&amp;M in both' : ''), 'var(--kmi)', _trkLine('+' + fmtC(totEarned - Cp.totEarned) + ' earned this week', FLAT)) +
       metric('Actual labor (JTD)', fmtC(totAct), sJtdU>0 ? (fmtC(totAct/sJtdU) + ' / unit') : 'no units logged yet', 'var(--acd)', _trkLine('+' + fmtC(totAct - Cp.totAct) + ' this week', FLAT)) +
       metric('Labor variance', (totVar>0?'+':'') + fmtC(totVar), 'earned \u2212 actual', varCol, _dVarHtml) +
     '</div>';
@@ -65077,13 +65238,39 @@ function renderProdTrackingView() {
       _trkDMoney((sEarn - sAct) - (Cp.prodTot.earn - Cp.prodTot.act)) + '</tr></tfoot></table></div></div>';   // TRKWEEK1
 
   // ---- field table ----
-  var fieldTable = fieldLines.length ? ('<div class="card"><div style="font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.6px;margin-bottom:12px">Field labor</div>' +
+  var fieldTable = C.field.length ? ('<div class="card"><div style="font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.6px;margin-bottom:12px">Field labor</div>' +
     '<div style="overflow-x:auto"><table style="min-width:780px;font-variant-numeric:tabular-nums"><thead><tr>' +
       '<th>Item</th><th style="text-align:right">JTD Fmn hrs</th><th style="text-align:right">JTD Mason hrs</th><th style="text-align:right">JTD PCC hrs</th><th style="text-align:right">JTD Lab hrs</th>' +
       '<th style="text-align:right">Est $</th><th style="text-align:right">Earned $</th><th style="text-align:right">Actual $</th><th style="text-align:right">Var $</th>' +
     '</tr></thead><tbody>' + fieldBody + '</tbody>' +
     '<tfoot><tr style="border-top:2px solid #eee;font-weight:700"><td>Field subtotal</td>' +
       td(n(fF)) + td(n(fM)) + td(n(fP)) + td(n(fL)) + td(fmtC(fEst)) + td(fmtC(fEarn)) + td(fmtC(fAct)) + vtd(fEarn - fAct) + '</tr></tfoot></table></div></div>') : '';
+
+  // ---- T&M table (TMPROD1) ----
+  var tmTable = '';
+  if (C.tm.show) {
+    var T = C.tm, tmLeft = _prodTmLeftText(T);
+    var tmHead = '<th style="text-align:right">Fmn hrs</th><th style="text-align:right">Mason hrs</th><th style="text-align:right">PCC hrs</th><th style="text-align:right">Lab hrs</th><th style="text-align:right">Total hrs</th>';
+    var tmHrs = function(o){ return td(n(o.f)) + td(n(o.m)) + td(n(o.p)) + td(n(o.l)) + td(n(_prodTmHrs(o))); };
+    var tmStat = function(lab, v, col){ return '<div style="min-width:110px"><div style="font-size:11px;color:#888">' + lab + '</div><div style="font-size:15px;font-weight:600' + (col ? ';color:' + col : '') + '">' + v + '</div></div>'; };
+    var tmList = (hasRead('view-tm-tickets') && T.src.rows.length) ? ('<details style="margin-top:12px"><summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--kmi)">Show what was counted (' + T.src.rows.length + ')</summary>' +
+      '<div style="overflow-x:auto;margin-top:8px"><table style="min-width:780px;font-variant-numeric:tabular-nums"><thead><tr><th>No.</th><th>Date</th><th>Work</th>' + tmHead + '</tr></thead><tbody>' +
+      T.src.rows.map(function(q){ return '<tr><td style="white-space:nowrap">' + _prodEsc(q.no) + '</td><td style="white-space:nowrap">' + _prodEsc(_prodWeekLabel(q.day)) + '</td><td style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + _prodEsc(q.desc) + '">' + _prodEsc(q.desc) + '</td>' + tmHrs(q) + '</tr>'; }).join('') +
+      '</tbody></table></div></details>') : '';
+    tmTable = '<div class="card" id="prod-tm-card"><div style="font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.6px;margin-bottom:4px">T&amp;M work</div>' +
+      '<div style="font-size:12px;color:#888;margin-bottom:12px">Kept apart from contract work. It does not change the % complete.</div>' +
+      '<div style="overflow-x:auto"><table style="min-width:640px;font-variant-numeric:tabular-nums"><thead><tr><th>Hours to date</th>' + tmHead + '<th style="text-align:right">Labor $</th></tr></thead><tbody>' +
+        _prodTmTableRows(T).map(function(q){ return '<tr' + (q.diff ? ' style="border-top:2px solid #eee;font-weight:700"' : '') + '><td>' + _prodEsc(q.t) + '</td>' + tmHrs(q.h) + td(fmtC(q.d)) + '</tr>'; }).join('') +
+      '</tbody></table></div>' +
+      '<div style="display:flex;flex-wrap:wrap;gap:12px 28px;margin-top:12px;padding-top:12px;border-top:2px solid #eee">' +
+        tmStat('Est $', fmtC(T.est)) + tmStat('Earned $', fmtC(T.earn)) + tmStat('Actual $', fmtC(T.act)) +
+        tmStat('Var $', (T.varv > 0 ? '+' : '') + fmtC(T.varv), T.varv < -0.005 ? BAD : '') +
+      '</div>' +
+      '<div style="font-size:12px;color:#555;line-height:1.6;margin-top:12px">' + _prodEsc(_prodTmGapText(T)) +
+        (tmLeft ? '<br>' + _prodEsc(tmLeft) : '') +
+        (T.byTicket && T.typed > 0 ? '<br>The ' + fmtC(T.typedAmt) + ' typed on the estimate is not added, since these hours take its place.' : '') +
+      '</div>' + tmList + '</div>';
+  }
 
   var catTable = C.categories.length ? ('<div class="card"><div style="font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.6px;margin-bottom:12px">Category completion</div>' +
     '<div style="overflow-x:auto"><table style="min-width:520px;font-variant-numeric:tabular-nums"><thead><tr>' +
@@ -65100,11 +65287,12 @@ function renderProdTrackingView() {
   var footnote = '<div style="font-size:11px;color:#999;line-height:1.6;margin-top:4px">' +
     'Actual MDU = ' + (defCrew ? ('default crew (' + _prodEsc(defCrew.name) + ') cost ' + fmtC(mdc)) : 'default crew cost') +
     ' \u00f7 Actual $/unit. Earned $ = Est $ \u00d7 % complete; variance is Earned \u2212 Actual. Field labor earns at the overall % complete (General items) or the category % complete (category-tied items). ' +
+    (C.tm.show ? 'T&amp;M earns the hours on signed tickets and approved T&amp;M change orders, up to the hours booked. ' : '') +   // TMPROD1
     'Overall % complete is labor-weighted across categories, with General labor distributed by direct-labor share. ' +
     'Everything shown is job-to-date through the selected week; \u25b2/\u25bc figures compare it with job-to-date one week earlier (green = better).</div>';   // TRKWEEK1
 
   host.innerHTML = _prodTrackWeekBarHtml(p, ws) +   // TRKWEEK1
-    _prodRateHintHtml(p) + _prodWeekBandHtml(p, ws) + metrics + prodTable + fieldTable + catTable + footnote;   // PRODRATES1
+    _prodRateHintHtml(p) + _prodWeekBandHtml(p, ws) + metrics + prodTable + fieldTable + tmTable + catTable + footnote;   // PRODRATES1
 }
 
 // ── Tracking document PDF (Phase 3b) — landscape letter, jsPDF ──────────
@@ -65204,8 +65392,9 @@ function prodExportTrackingPdf(opts) {
       [ (Wk.pctBefore*100).toFixed(1) + ' to ' + (Wk.pctAfter*100).toFixed(1) + '%',
         'complete, ' + ((Wk.pctAfter-Wk.pctBefore)>=0?'+':'-') + Math.abs((Wk.pctAfter-Wk.pctBefore)*100).toFixed(1) + ' pts', null ]
     ];
+    if (Wk.tot.tmAct) cells.splice(4, 0, [ money(Wk.tot.tmAct), 'T&M labor', null ]);   // TMPROD1
     if (Wk.tot.fieldAct) cells.splice(4, 0, [ money(Wk.tot.fieldAct), 'field labor', null ]);   // PAGEFIX8
-    var sx = LM + 10, sw = cells.length > 5 ? 118 : 142;
+    var sx = LM + 10, sw = cells.length > 6 ? 101 : (cells.length > 5 ? 118 : 142);
     cells.forEach(function(c){
       sf('bold',11,c[2] || [0,0,0]); doc.text(String(c[0]), sx, by);
       sf('normal',6.5,[156,140,94]); doc.text(one(c[1],sw-10), sx, by+9);
@@ -65225,7 +65414,7 @@ function prodExportTrackingPdf(opts) {
     by += 3; ln(LM+10, by, RM-10, by, 0.4, [234,223,192]); by += 10;
     Wk.lines.slice(0, 8).forEach(function(r){
       sf('normal',8,[0,0,0]);
-      doc.text(one(r.name + (r.isProd ? '' : '  (field labor)'), wcols[0].w - 6), wcols[0].left, by);
+      doc.text(one(r.name + (r.isProd ? '' : (r.isTm ? '  (T&M)' : '  (field labor)')), wcols[0].w - 6), wcols[0].left, by);
       function put(i, txt, col){
         sf('normal',8,col || [0,0,0]);
         doc.text(String(txt), wcols[i].right - 4, by, { align:'right' });
@@ -65320,6 +65509,31 @@ function prodExportTrackingPdf(opts) {
     fst(1,num(ff.fF)); fst(2,num(ff.fM)); fst(3,num(ff.fP)); fst(4,num(ff.fL)); fst(5,money(ff.est)); fst(6,money(ff.earn)); fst(7,money(ff.act));
     fst(8, ((ff.earn-ff.act)>0?'+':'') + money(ff.earn-ff.act), (ff.earn-ff.act)>0 ? GOOD : ((ff.earn-ff.act)<0 ? BAD : [0,0,0]));
     y += 24;
+  }
+
+  if (C.tm.show) {   // TMPROD1
+    var T = C.tm, tRows = _prodTmTableRows(T), tLeft = _prodTmLeftText(T);
+    var tcols = [{label:'Hours to date',w:230,align:'left'},{label:'Fmn hrs',w:66},{label:'Mason hrs',w:66},{label:'PCC hrs',w:62},{label:'Lab hrs',w:66},{label:'Total hrs',w:66},{label:'Labor $',w:90}];
+    var tx = LM; tcols.forEach(function(c){ c.left = tx; c.right = tx + c.w; tx += c.w; });
+    var tRight = tcols[tcols.length-1].right;
+    sf('normal',7.5,GREY);
+    var tText = doc.splitTextToSize(_prodTmGapText(T) + (tLeft ? ' ' + tLeft : '') +
+      (T.byTicket && T.typed > 0 ? ' The ' + money(T.typedAmt) + ' typed on the estimate is not added, since these hours take its place.' : ''), RM-LM);
+    if (y + 28 + tRows.length*16 + 24 + tText.length*9 + 10 > FOOTER_TOP) { doc.addPage(); letterhead(true); y = 92; }
+    else y += 4;
+    sf('bold',11,NAVY); doc.text('T&M work', LM, y);
+    sf('normal',7.5,GREY); doc.text('Kept apart from contract work. It does not change the % complete.', LM+62, y); y += 14;
+    sf('bold',7,[90,90,90]); tcols.forEach(function(c){ if (c.align==='left') doc.text(c.label, c.left, y); else doc.text(c.label, c.right-3, y, {align:'right'}); });
+    ln(LM, y+4, tRight, y+4, 0.6, [180,180,180]); y += 8;
+    tRows.forEach(function(q){
+      var ty = y + 10; sf(q.diff ? 'bold' : 'normal',8,[0,0,0]); doc.text(one(q.t, tcols[0].w-3), tcols[0].left, ty);
+      [num(q.h.f), num(q.h.m), num(q.h.p), num(q.h.l), num(_prodTmHrs(q.h)), money(q.d)].forEach(function(v, i){ doc.text(String(v), tcols[i+1].right-3, ty, {align:'right'}); });
+      y += 16; ln(LM, y, tRight, y, 0.25, [238,238,238]);
+    });
+    var tty = y + 12;
+    sf('bold',8,[0,0,0]); doc.text('Est ' + money(T.est) + '      Earned ' + money(T.earn) + '      Actual ' + money(T.act), LM, tty);
+    sf('bold',8, T.varv < -0.005 ? BAD : [0,0,0]); doc.text('Variance ' + (T.varv > 0 ? '+' : '') + money(T.varv), tRight-3, tty, {align:'right'});
+    y = tty + 13; sf('normal',7.5,GREY); doc.text(tText, LM, y); y += tText.length*9 + 9;
   }
 
   if (C.categories.length) {
@@ -70795,7 +71009,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-29-SELECT1';   // SELECT1: approved selections (submittal card with approval check, sub tab under Submittals, phone page), was 2026-12-29-BSTORE1
+var KMI_BUILD = '2026-12-29-TMPROD1';   // TMPROD1: T&M ticket hours count in production tracking, in a section of their own, was 2026-12-29-SELECT1
 
 var _kmiSessionId = (function(){
   try {
