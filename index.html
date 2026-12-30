@@ -3015,7 +3015,7 @@ body.kai-open #kai-panel{display:flex}
     #pg-fin-statements .fs-scroll{overflow-x:auto}
   </style>
   <div class="ph"><div><h1>Financial Statements</h1><div class="sub" id="fs-sub">Compiled from the Foundation general ledger.</div><div class="stripe"></div></div>
-    <div style="display:flex;gap:8px;align-items:center"><span id="fs-sync" style="font-size:11.5px;color:#888"></span><button class="btn btn-sm" onclick="fsExportCsv()">Export CSV</button></div></div>
+    <div style="display:flex;gap:8px;align-items:center"><span id="fs-sync" style="font-size:11.5px;color:#888"></span><button class="btn btn-sm" onclick="fsExportPdf()">Export PDF</button><button class="btn btn-sm" onclick="fsExportCsv()">Export CSV</button></div></div>
   <div id="fs-periods" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:12px"></div>
   <div id="fs-tabs" style="display:flex;flex-wrap:wrap;gap:4px;border-bottom:2px solid #e5e5e5;margin-bottom:14px"></div>
   <div id="fs-body"></div>
@@ -43369,7 +43369,7 @@ async function _eqbApplyMove(id, toCol, fromCol){
   if(fromCol==='maint' && toCol!=='maint') e.isDown=false;
   e.updatedAt=nowISO;
   e.updatedByUserId=(_currentUser&&_currentUser.id)||null;
-  var mv={ id:'em'+Date.now()+'_'+Math.floor(Math.random()*1000), equipmentId:e.id, fromCol:fromCol, toCol:toCol,
+  var mv={ id:kmiRowId('em'), equipmentId:e.id, fromCol:fromCol, toCol:toCol,
            movedByUserId:(_currentUser&&_currentUser.id)||null, source:'manual', movedAt:nowISO, createdAt:nowISO };
   db.equipmentMoves = db.equipmentMoves || [];
   db.equipmentMoves.unshift(mv);
@@ -43507,6 +43507,7 @@ async function _eqbSaveForm(){
     var model=(g('eqf-model').value||'').trim();
     if(!model){ alert('Please enter the model.'); return; }
     var own=(g('eqf-own').value)||'owned';
+    if(own==='rented' && kmiRentalDateStop([{ id:'eqf-ron', label:'On-rent date', was:existing?existing.rentalOn:'' }])) return;   // PAGEFIX6
     rec={
       kind:'unit', model:model, name:model, manufacturer:(g('eqf-mfr').value||'').trim(),
       unitNo:(g('eqf-unit').value||'').trim(), serial:(g('eqf-serial').value||'').trim(),
@@ -43525,6 +43526,7 @@ async function _eqbSaveForm(){
     var pk=(g('eqf-pkg').value)||'frame';
     var pv=(g('eqf-pvendor').value||'').trim();
     if(!pv){ alert('Please enter the package vendor.'); return; }
+    if(kmiRentalDateStop([{ id:'eqf-onsite', label:'On-site date', was:existing?existing.onSite:'' }])) return;   // PAGEFIX6
     rec={
       kind:'package', pkgType:pk, vendor:pv, name:'',
       onSite:(g('eqf-onsite').value)||null, currentCol:col,
@@ -43592,7 +43594,7 @@ async function _eqbStrike(id){
   if(!confirm('Mark '+lbl.trim()+' on '+_eqbColName(e.currentCol)+' as struck?\n\nIt leaves the active board (history and invoices are kept).')) return;
   var nowISO=new Date().toISOString();
   e.struck=true; e.struckAt=nowISO; e.updatedAt=nowISO; e.updatedByUserId=(_currentUser&&_currentUser.id)||null;
-  var mv={ id:'em'+Date.now()+'_'+Math.floor(Math.random()*1000), equipmentId:e.id, fromCol:e.currentCol, toCol:'struck',
+  var mv={ id:kmiRowId('em'), equipmentId:e.id, fromCol:e.currentCol, toCol:'struck',
            movedByUserId:(_currentUser&&_currentUser.id)||null, source:'manual', movedAt:nowISO, createdAt:nowISO };
   db.equipmentMoves = db.equipmentMoves || []; db.equipmentMoves.unshift(mv);
   saveDB(); closeModal();
@@ -43648,8 +43650,9 @@ async function _eqbInvAdd(id){
   var date=(g('eqi-date').value)||null;
   var amt=Number((g('eqi-amt').value||'').replace(/[$,\s]/g,''));
   if(isNaN(amt) || amt<=0){ alert('Please enter a valid invoice amount.'); return; }
+  if(kmiRentalDateStop([{ id:'eqi-date', label:'Invoice date', was:'' }])) return;   // PAGEFIX6
   var nowISO=new Date().toISOString();
-  var inv={ id:'ei'+Date.now()+'_'+Math.floor(Math.random()*1000), equipmentId:e.id, vendor:e.vendor||'',
+  var inv={ id:kmiRowId('ei'), equipmentId:e.id, vendor:e.vendor||'',
             invoiceNo:no, invoiceDate:date, amount:amt, periodStart:null, periodEnd:null,
             costCode:_eqbCode(e)||null, jobCol:e.currentCol||null, fileUrl:'', apInvoiceId:null,
             source:'manual', createdAt:nowISO, createdByUserId:(_currentUser&&_currentUser.id)||null };
@@ -53528,19 +53531,82 @@ function apReviewFixPayee(ev,id){
   apOpenPayeePicker(id, function(){ apRenderReview(); });
 }
 
-// Inbox "Job" cell — reflects the coded distribution once an invoice is coded:
-// the single job, "Multiple (n)" for a split spanning jobs, or "Overhead" for GL.
-function apInvoiceJobCell(i){
-  var coded = String(i.status||'received') !== 'received';
-  var lines = coded ? (db.apInvoiceLines||[]).filter(function(l){ return String(l.invoiceId)===String(i.id); }) : [];
+// ── Which job an AP invoice belongs to (PAGEFIX6) ──────────────────────
+// Once coded: the jobs on its coded lines. Before that: the job number printed
+// on the invoice, if it is on the job list. What the vendor printed can be an
+// address, an order number or a name, so it is never treated as a job itself.
+// Read-only: nothing here changes an invoice, its coding or its export.
+//   { jobs:[...], overhead:bool, printed:'' }   jobs empty + not overhead = no match
+var _apTieIx = null;   // lines by invoice + job list, kept for one pass over the invoices only
+function _apTieReset(){ _apTieIx = null; }
+function _apTieIndex(){
+  if(_apTieIx) return _apTieIx;
+  var ix={ lines:{}, no:{}, name:{} };
+  (db.apInvoiceLines||[]).forEach(function(l){ var k=String(l.invoiceId); (ix.lines[k]=ix.lines[k]||[]).push(l); });
+  (db.projects||[]).forEach(function(p){
+    var n=String(p.number||'').trim(); if(!n) return;
+    ix.no[n]=p.name||'';
+    var nm=_apTieNorm(p.name); if(nm) ix.name[nm]=(ix.name[nm]===undefined)?n:'';   // '' = two jobs share the name
+  });
+  _apTieIx=ix;
+  Promise.resolve().then(_apTieReset);
+  return ix;
+}
+function _apTieNorm(t){ return String(t||'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim(); }
+// Printed text -> job number on the list, or ''. Only the number by itself
+// (12345, Job #12345, 12345-001) or the exact job name. A number with other
+// words is not taken: vendors have printed one job's name with another's number.
+function _apTiePrinted(t){
+  t=String(t||'').trim(); if(!t) return '';
+  var ix=_apTieIndex();
+  if(ix.no[t]!==undefined) return t;
+  var m=t.match(/^(?:job|project)?\s*(?:no\.?|number)?\s*[:#]?\s*(\d{5})(?:-\d{1,3})?\.?$/i);
+  if(m && ix.no[m[1]]!==undefined) return m[1];
+  return ix.name[_apTieNorm(t)]||'';
+}
+function _apJobTie(i){
+  var out={ jobs:[], overhead:false, printed:'' };
+  var lines = String(i.status||'received')!=='received' ? (_apTieIndex().lines[String(i.id)]||[]) : [];
   if(lines.length){
-    var jobLines = lines.filter(function(l){ return l.distType==='job' && l.jobNo; });
-    if(!jobLines.length) return '<span style="color:#aaa">Overhead</span>';
-    var js=[]; jobLines.forEach(function(l){ if(js.indexOf(l.jobNo)<0) js.push(l.jobNo); });
-    if(js.length===1) return apEsc(js[0]);
-    return '<span title="'+apEsc(js.join(', '))+'">Multiple ('+js.length+')</span>';
+    lines.forEach(function(l){ var j=String(l.jobNo||'').trim(); if(l.distType==='job' && j && out.jobs.indexOf(j)<0) out.jobs.push(j); });
+    out.overhead=!out.jobs.length;
+    return out;
   }
-  return i.jobNo ? apEsc(i.jobNo) : '<span style="color:#aaa">\u2014</span>';
+  out.printed=String(i.jobNo||'').trim();
+  var hit=_apTiePrinted(out.printed);
+  if(hit) out.jobs.push(hit);
+  return out;
+}
+// The Job filter on AP Invoices and AP Approvals: real jobs, then overhead and
+// the invoices no job could be found for.
+function _apJobFilterHtml(id, handler, list, cur){
+  _apTieReset();
+  var ix=_apTieIndex(), jobs={}, oh=0, none=0;
+  list.forEach(function(i){ var t=_apJobTie(i); if(t.overhead) oh++; else if(!t.jobs.length) none++; t.jobs.forEach(function(j){ jobs[j]=1; }); });
+  function opt(v,l){ return '<option value="'+apEsc(v)+'"'+(String(cur)===String(v)?' selected':'')+'>'+apEsc(l)+'</option>'; }
+  var h='<select id="'+id+'" onchange="'+handler+'()" style="font-family:inherit;border:1px solid #d8dce6;border-radius:6px;padding:6px 8px;font-size:12.5px;min-width:120px;max-width:230px">'+opt('','All jobs');
+  Object.keys(jobs).sort(function(a,b){ return a.localeCompare(b,undefined,{numeric:true}); }).forEach(function(j){ h+=opt(j, j+(ix.no[j]?(' \u2014 '+ix.no[j]):'')); });
+  if(oh || cur==='__oh__') h+=opt('__oh__','Overhead (no job)');
+  if(none || cur==='__none__') h+=opt('__none__','No matching job ('+none+')');
+  return h+'</select>';
+}
+function _apJobFilterPasses(i, want){
+  if(!want) return true;
+  var t=_apJobTie(i);
+  if(want==='__oh__') return t.overhead;
+  if(want==='__none__') return !t.overhead && !t.jobs.length;
+  return t.jobs.indexOf(want)>=0;
+}
+
+// "Job" cell — the single job, "Multiple (n)" for a split spanning jobs, or
+// "Overhead" for GL. Before coding: the job the printed number matches, else
+// the printed text marked as not on the job list.
+function apInvoiceJobCell(i){
+  var t=_apJobTie(i);
+  if(t.overhead) return '<span style="color:#aaa">Overhead</span>';
+  if(t.jobs.length>1) return '<span title="'+apEsc(t.jobs.join(', '))+'">Multiple ('+t.jobs.length+')</span>';
+  if(t.jobs.length) return (t.printed && t.printed!==t.jobs[0]) ? '<span title="'+apEsc('Printed on the invoice: '+t.printed)+'" style="border-bottom:1px dotted #9aa0b4">'+apEsc(t.jobs[0])+'</span>' : apEsc(t.jobs[0]);
+  return t.printed ? '<span title="Printed on the invoice. Not on the job list." style="color:#9A6A00;font-style:italic">'+apEsc(t.printed)+'</span><div style="font-size:10px;color:#9aa0b4">no matching job</div>' : '<span style="color:#aaa">\u2014</span>';
 }
 
 // AP Invoices inbox status filter — clickable KPI boxes act like AP Approvals.
@@ -53570,9 +53636,9 @@ function _apVoided(){ return (db.apInvoices||[]).filter(function(i){ return !!i.
 function _apIsVoided(i){ return !!(i && i.voidedAt); }
 // Primary job number for sorting (coded job lines first, else the header job).
 function _apPrimaryJob(i){
-  var jl=(db.apInvoiceLines||[]).filter(function(l){ return String(l.invoiceId)===String(i.id) && l.distType==='job' && l.jobNo; }).map(function(l){ return String(l.jobNo); });
-  if(jl.length){ jl.sort(function(a,b){ return a.localeCompare(b,undefined,{numeric:true}); }); return jl[0]; }
-  return i.jobNo?String(i.jobNo):'';
+  var t=_apJobTie(i);   // PAGEFIX6
+  if(t.jobs.length) return t.jobs.slice().sort(function(a,b){ return a.localeCompare(b,undefined,{numeric:true}); })[0];
+  return t.printed ? ('zzz '+t.printed) : '';   // not a job: after the jobs
 }
 
 var _apInboxFilter = 'tocode';   // default view = the coding queue (received + coded)
@@ -53647,10 +53713,7 @@ function _apInvColPasses(i){
   var f=_apInv;
   if(f.ven && (apVendorDisplayName(i)||i.vendorName||'')!==f.ven) return false;
   if(f.no && String(i.invoiceNo||'').toLowerCase().indexOf(f.no.toLowerCase())<0) return false;
-  if(f.job){
-    var lines=(db.apInvoiceLines||[]).filter(function(l){ return String(l.invoiceId)===String(i.id); });
-    if(String(i.jobNo||'')!==f.job && !lines.some(function(l){ return String(l.jobNo||'')===f.job; })) return false;
-  }
+  if(!_apJobFilterPasses(i, f.job)) return false;   // PAGEFIX6
   if(f.src && String(i.source||'upload')!==f.src) return false;
   var amin=parseFloat(f.amin); if(!isNaN(amin) && (Number(i.total)||0)<amin) return false;
   var amax=parseFloat(f.amax); if(!isNaN(amax) && (Number(i.total)||0)>amax) return false;
@@ -53770,6 +53833,7 @@ async function apChkRematch(){
 
 function renderApInbox(){
   if (!hasRead('ap-invoices')) return;
+  _apTieReset();   // PAGEFIX6
   var live = _apLive();
   var all = live.slice();
   var cnt = { tocode:0, pending:0, approved:0, exported:0, completed:0, rejected:0, all:live.length, void:_apVoided().length };
@@ -53798,13 +53862,13 @@ function renderApInbox(){
     else {
       function uq(a){ var o={},out=[]; a.forEach(function(v){ if(v!=null&&v!==''&&!o[v]){o[v]=1;out.push(v);} }); return out.sort(); }
       var vens=uq(all.map(function(i){return apVendorDisplayName(i)||i.vendorName;}));
-      var jobs=uq(all.reduce(function(acc,i){ acc.push(i.jobNo); (db.apInvoiceLines||[]).forEach(function(l){ if(String(l.invoiceId)===String(i.id)) acc.push(l.jobNo); }); return acc; },[]));
       function sel(id,label,vals,cur){ return '<select id="'+id+'" onchange="_apInvOnFilter()" style="font-family:inherit;border:1px solid #d8dce6;border-radius:6px;padding:6px 8px;font-size:12.5px;min-width:120px"><option value="">'+label+'</option>'+vals.map(function(v){return '<option'+(String(v)===String(cur)?' selected':'')+'>'+apEsc(v)+'</option>';}).join('')+'</select>'; }
       function fc(label,inner){ return '<div style="display:flex;flex-direction:column;gap:3px"><label style="font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:#9aa0b4">'+label+'</label>'+inner+'</div>'; }
       fEl.innerHTML='<div style="background:#fff;border:1px solid #e7e9f0;border-radius:9px;padding:12px 14px;margin-bottom:16px;display:flex;gap:10px 12px;flex-wrap:wrap;align-items:flex-end">'+
         fc('Vendor',sel('ai-f-ven','All vendors',vens,_apInv.ven))+
         fc('Invoice #','<input id="ai-f-no" oninput="_apInvOnFilter()" value="'+apEsc(_apInv.no)+'" placeholder="search\u2026" style="border:1px solid #d8dce6;border-radius:6px;padding:6px 8px;font-size:12.5px;min-width:120px">')+
-        fc('Job',sel('ai-f-job','All jobs',jobs,_apInv.job))+
+        fc('Job',_apJobFilterHtml('ai-f-job','_apInvOnFilter',all,_apInv.job))+   // PAGEFIX6
+       
         fc('Source','<select id="ai-f-src" onchange="_apInvOnFilter()" style="font-family:inherit;border:1px solid #d8dce6;border-radius:6px;padding:6px 8px;font-size:12.5px;min-width:120px"><option value="">All sources</option><option value="upload"'+(_apInv.src==='upload'?' selected':'')+'>Upload</option><option value="email"'+(_apInv.src==='email'?' selected':'')+'>Email</option></select>')+
         fc('Amount','<div style="display:flex;gap:5px;align-items:center"><input id="ai-f-amin" oninput="_apInvOnFilter()" value="'+apEsc(_apInv.amin)+'" placeholder="min" style="width:74px;border:1px solid #d8dce6;border-radius:6px;padding:6px 7px;font-size:12.5px"><span style="color:#aaa">\u2013</span><input id="ai-f-amax" oninput="_apInvOnFilter()" value="'+apEsc(_apInv.amax)+'" placeholder="max" style="width:74px;border:1px solid #d8dce6;border-radius:6px;padding:6px 7px;font-size:12.5px"></div>')+
         fc('Date','<div style="display:flex;gap:5px;align-items:center"><input id="ai-f-dfrom" type="date" onchange="_apInvOnFilter()" value="'+apEsc(_apInv.dfrom)+'" style="border:1px solid #d8dce6;border-radius:6px;padding:5px 7px;font-size:12.5px"><span style="color:#aaa">\u2013</span><input id="ai-f-dto" type="date" onchange="_apInvOnFilter()" value="'+apEsc(_apInv.dto)+'" style="border:1px solid #d8dce6;border-radius:6px;padding:5px 7px;font-size:12.5px"></div>')+
@@ -54271,7 +54335,7 @@ async function apHandleUpload(evt){
 }
 
 function apLog(invoiceId, action, detail){
-  var entry = { id:'aplog-'+Date.now()+'-'+Math.floor(Math.random()*1000), invoiceId:invoiceId, actor:(_currentUser?_currentUser.email:''), action:action, detail:detail||'' };
+  var entry = { id:kmiRowId('aplog-'), invoiceId:invoiceId, actor:(_currentUser?_currentUser.email:''), action:action, detail:detail||'' };
   db.apInvoiceLog.push(entry);
   if(supabaseClient){ (async function(){ try{ var r=await supabaseClient.from('kmi_ap_invoice_log').insert(toSBApLog(entry)); if(r&&r.error) console.warn('ap_log insert:',r.error.message);}catch(e){console.warn('ap_log exception:',e);} })(); }
 }
@@ -54931,6 +54995,12 @@ async function apCodeSave(submit){
   if(_apIsLocked(i)){ alert(_apLockedMsg(i)); return; }
   if(i.isDuplicate && !d.dupDismissed){ alert('This invoice is flagged as a possible duplicate. Confirm it isn\u2019t a duplicate before coding.'); return; }
   if(!d.foundationVendorNo){ alert('Pick the Foundation payee before saving.'); return; }
+  // PAGEFIX6: before anything is saved. A period nobody touched is left alone.
+  if(d.rental && g('apc-rstart')){
+    var _ro=d.rental.orig||{}, _rb=['apc-rstart','apc-rend'].some(function(x){ var q=g(x); return !!(q && q.validity && q.validity.badInput); });
+    if((_rb || d.rental.start!==_ro.start || d.rental.end!==_ro.end) &&
+       kmiRentalDateStop([{ id:'apc-rstart', label:'Rental start', was:_ro.start },{ id:'apc-rend', label:'Rental end', was:_ro.end }], { period:true })) return;
+  }
   // build lines
   _apReadHeader(i);
   var tot = Number(i.total)||0;
@@ -55213,7 +55283,10 @@ function _aprSyncCta(){
 function _apRentalConfirm(){
   var p=_apRentalQueue[_apRentalPos]; if(!p) return;
   if(_aprChoice==='existing' && p._match){ _apRentalDoAttach(p._match); }
-  else { _apRentalDoCreate(p); }
+  else {
+    if(kmiRentalDateStop([{ id:'apr-date', label:_aprKind==='unit'?'On-rent date':'On-site date', was:_apRentalDate }])) return;   // PAGEFIX6
+    _apRentalDoCreate(p);
+  }
 }
 function _apRentalSkip(){ _apRentalNext(); }
 function _apRentalNext(){ _apRentalPos++; _apRentalStep(); }
@@ -55223,7 +55296,7 @@ async function _apRentalDoAttach(equip){
   var dupe=(db.equipmentInvoices||[]).some(function(iv){ return String(iv.apInvoiceId)===String(i.id) && String(iv.equipmentId)===String(equip.id); });
   if(!dupe){
     var nowISO=new Date().toISOString();
-    var inv={ id:'ei'+Date.now()+'_'+Math.floor(Math.random()*1000), equipmentId:equip.id,
+    var inv={ id:kmiRowId('ei'), equipmentId:equip.id,
       vendor:equip.vendor||(i.foundationVendorName||i.vendorName||''),
       invoiceNo:i.invoiceNo||'', invoiceDate:i.invoiceDate||null, amount:p.amount,
       periodStart:(g('apr-date')&&g('apr-date').value)||_apRentalDate||null, periodEnd:null,
@@ -55449,7 +55522,7 @@ function _apRegPasses(i){
   if(r.ven && (apVendorDisplayName(i)||i.vendorName||'')!==r.ven) return false;
   if(r.no && String(i.invoiceNo||'').toLowerCase().indexOf(r.no.toLowerCase())<0) return false;
   var lines=_apInvLines(i);
-  if(r.job && String(i.jobNo||'')!==r.job && !lines.some(function(l){return String(l.jobNo||'')===r.job;})) return false;
+  if(!_apJobFilterPasses(i, r.job)) return false;   // PAGEFIX6
   if(r.code && !lines.some(function(l){return String(l.costCode||'')===r.code || String(l.glNo||'')===r.code;})) return false;
   if(r.cls && !lines.some(function(l){return String(l.costClass||'')===r.cls;})) return false;
   if(r.appr){ if(r.appr==='__none__'){ if(i.approverId) return false; } else if(String(i.approverId)!==r.appr) return false; }
@@ -55491,6 +55564,7 @@ function apRegClear(){ _apReg={ status:_apReg.status, ven:'', no:'', job:'', cod
 }
 
 function _apRegRender(){
+  _apTieReset();   // PAGEFIX6
   var base=_apRegScopedBase();
   // stat counts over the scoped set (exported vs completed are exclusive)
   var c={ pending:0, unassigned:0, hold:0, approved:0, exported:0, completed:0, rejected:0, all:base.length };
@@ -59573,6 +59647,78 @@ function fsExportCsv(){
   setTimeout(function(){ URL.revokeObjectURL(a.href); }, 2000);
 }
 
+// PAGEFIX6: the statement on screen as a PDF. It prints the rows of the same
+// table the page draws (_fsIsHtml / _fsBsHtml), so figures, rounding, folded
+// sections and opened GL accounts can't differ from the screen.
+function fsExportPdf(){
+  if (!hasRead('fin-statements')) return;
+  if (!_fsCur()) { showToast('The statement is still loading. Try again in a moment.', 'error'); return; }
+  if (!window.jspdf || !window.jspdf.jsPDF) { alert('PDF library still loading. Try again in a moment.'); return; }
+  var bs = _fs.tab === 'bs', y0 = _fs.year, m0 = _fs.month, st = _fsStatus();
+  var open = _fsCur().checks.filter(function(c){ return c.status === 'FAIL'; }).length;
+  var tpl = document.createElement('template'); tpl.innerHTML = bs ? _fsBsHtml() : _fsIsHtml();
+  var heads = [].map.call(tpl.content.querySelectorAll('thead th'), function(t){ return t.textContent; });
+  var rows = [].map.call(tpl.content.querySelectorAll('tbody tr'), function(tr){
+    [].forEach.call(tr.querySelectorAll('.fs-chev'), function(x){ x.remove(); });
+    var code = tr.querySelector('.fs-code'), ct = ''; if (code) { ct = code.textContent; code.remove(); }
+    return { k: (tr.className.match(/fs-(big|sec|line|acct|tot|key)/) || [])[1] || 'line', code: ct,
+             c: [].map.call(tr.children, function(td){ return td.textContent.replace(/\s+/g, ' ').trim(); }) };
+  });
+
+  var doc = new window.jspdf.jsPDF({ unit: 'pt', format: 'letter', orientation: bs ? 'portrait' : 'landscape' });
+  var PW = bs ? 612 : 792, PH = bs ? 792 : 612, LM = 36, RM = PW - LM, W = RM - LM, bottom = PH - 38, RH = 13;
+  var BLUE = [30, 36, 72], GOLD = [200, 168, 75], GOLDD = [138, 109, 31], GRAY = [100, 100, 110], RED = [138, 59, 30], BLK = [0, 0, 0];
+  var ws = bs ? [92, 92, 92] : [74, 38, 74, 38, 78, 38, 78, 38], first = W - ws.reduce(function(a, b){ return a + b; }, 0);
+  var right = [], x = LM + first; ws.forEach(function(w){ x += w; right.push(x - 3); });
+  function sf(w, sz, c){ doc.setFont('helvetica', w); doc.setFontSize(sz); doc.setTextColor(c[0], c[1], c[2]); }
+  function fit(t, w){ if (doc.getTextWidth(t) <= w) return t; while (t.length > 1 && doc.getTextWidth(t + '\u2026') > w) t = t.slice(0, -1); return t + '\u2026'; }
+  function rule(yy, w, c){ doc.setDrawColor(c[0], c[1], c[2]); doc.setLineWidth(w); doc.line(LM, yy, RM, yy); }
+  function head(){
+    sf('bold', 13, BLUE); doc.text('KMI Construction LLC', LM, 42);
+    sf('bold', 11, BLK); doc.text(bs ? 'Balance Sheet' : 'Income Statement', LM, 57);
+    var last = new Date(y0, m0, 0);
+    sf('normal', 8.5, GRAY); doc.text((bs ? 'As of ' : 'Period ending ') + last.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }) + '  \u00b7  whole dollars', LM, 69);
+    sf('bold', 9, st === 'final' ? BLUE : RED); doc.text(st === 'final' ? 'FINAL' : 'DRAFT', RM, 42, { align: 'right' });
+    if (st !== 'final' && open) { sf('normal', 7.5, RED); doc.text(open + ' close check' + (open === 1 ? '' : 's') + ' not passed', RM, 54, { align: 'right' }); }
+    rule(76, 1.5, GOLD);
+    sf('bold', 7.5, [60, 60, 60]); doc.text(heads[0], LM + 2, 89);
+    for (var i = 1; i < heads.length; i++) doc.text(heads[i], right[i - 1], 89, { align: 'right' });
+    rule(94, 0.7, [150, 150, 150]);
+    return 107;
+  }
+  var y = head();
+  rows.forEach(function(r){
+    var lead = (r.k === 'sec' || r.k === 'big') ? 3 : 0;   // don't leave a heading alone at the foot of a page
+    if (y + (lead + 1) * RH - 9 > bottom) { doc.addPage(); y = head(); }
+    if (r.k === 'big' || r.k === 'sec') {
+      if (r.k === 'big') { y += 3; rule(y - 10, 1, BLUE); sf('bold', 9.5, BLUE); } else sf('bold', 7.5, GOLDD);
+      doc.text(r.k === 'sec' ? r.c[0].toUpperCase() : r.c[0], LM + 2, y); y += RH; return;
+    }
+    if (r.k === 'key') { doc.setFillColor(238, 240, 247); doc.rect(LM, y - 9.5, W, RH, 'F'); rule(y - 9.5, 1, BLUE); }
+    if (r.k === 'tot') rule(y - 9.5, 0.5, [150, 150, 160]);
+    var bold = r.k === 'key' || r.k === 'tot', ind = r.k === 'acct' ? 30 : r.k === 'tot' ? 22 : r.k === 'key' ? 2 : 12;
+    var size = r.k === 'acct' ? 7 : 8, col = r.k === 'key' ? BLUE : r.k === 'acct' ? [70, 70, 80] : BLK;
+    sf(bold ? 'bold' : 'normal', size, col);
+    var cap = fit(r.c[0], first - ind - (r.code ? 34 : 6)); doc.text(cap, LM + ind, y);
+    if (r.code) { var cw = doc.getTextWidth(cap); sf('normal', 6.5, [140, 144, 158]); doc.text(r.code, LM + ind + cw + 5, y); }
+    for (var i = 1; i < r.c.length; i++) {
+      if (!r.c[i]) continue;
+      var pct = /%$/.test(heads[i]);
+      sf(bold ? 'bold' : 'normal', pct ? size - 0.8 : size, pct && !bold ? [107, 112, 128] : col);
+      doc.text(r.c[i], right[i - 1], y, { align: 'right' });
+    }
+    y += r.k === 'acct' ? RH - 2 : RH;
+  });
+  var stamp = new Date().toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }), who = _frWho();
+  var sync = (g('fs-sync') || {}).textContent || '', np = doc.getNumberOfPages();
+  for (var p = 1; p <= np; p++) {
+    doc.setPage(p); sf('normal', 6.5, GRAY);
+    doc.text(fit('Compiled from the Foundation general ledger' + (sync ? ' (' + sync + ')' : '') + '. Generated ' + stamp + (who ? ' by ' + who : '') + ' \u00b7 kmi.build', W - 70), LM, PH - 20);
+    doc.text('Page ' + p + ' of ' + np, RM, PH - 20, { align: 'right' });
+  }
+  doc.save('KMI_' + (bs ? 'Balance_Sheet' : 'Income_Statement') + '_' + _fsKey(y0, m0).slice(0, 7) + (st === 'final' ? '_FINAL' : '_DRAFT') + '.pdf');
+}
+
 // ════════════════════════════════════════════════════════════════════════
 // RENTAL REVIEW (MR1) — rental periods on AP invoices, vendor layout notes,
 // and the Rental Review page (By Project / Detail / Vendor Totals / Layout
@@ -59610,6 +59756,34 @@ function _rrFmtDate(iso){
   if(!iso) return '';
   var m = String(iso).match(/^(\d{4})-(\d{2})-(\d{2})/);
   return m ? ((+m[2])+'/'+(+m[3])+'/'+m[1].slice(2)) : String(iso);
+}
+// PAGEFIX6: typed rental dates. Leaving the year box early gives year 0006 or
+// 0026, and a half-typed date reads as empty, so both would be stored without
+// a word. fields: [{ id, label, was }]. opt.period: the first two are start and
+// end. Returns true when the save must stop (the person has been told why).
+//   Refused: not a whole date, more than 5 years back or 2 years ahead, start after end.
+//   Asked:   a newly typed period or start over a year long, or a date over a year ahead.
+function kmiRentalDateStop(fields, opt){
+  var today=_rrTodayIso(), yr=+today.slice(0,4), vals=[], ask=[];
+  function long(v){ var m=String(v).match(/^(\d+)-(\d\d)-(\d\d)$/); return m ? (+m[2])+'/'+(+m[3])+'/'+m[1] : String(v); }
+  function shift(n){ return (yr+n)+today.slice(4); }
+  function stop(el, msg){ alert(msg); try{ el.focus(); }catch(e){} return true; }
+  for(var k=0;k<fields.length;k++){
+    var f=fields[k], el=g(f.id), v=el ? (el.value||'') : ''; vals.push(v);
+    if(!el) continue;
+    if(el.validity && el.validity.badInput) return stop(el, f.label+' isn\u2019t a complete date. Finish it or clear it.');
+    if(!v) continue;
+    if(v.length!==10 || v<shift(-5) || v>shift(2)) return stop(el, f.label+' can\u2019t be '+long(v)+'. Check the year.');
+    if(v!==(f.was||'') && v>shift(1)) ask.push(f.label+' is more than a year from now ('+long(v)+').');
+  }
+  var per=!!(opt && opt.period), s=vals[0], e=per ? vals[1] : '';
+  if(per && s && e && s>e) return stop(g(fields[0].id), 'The rental period start is after the end.');
+  var changed=s!==(fields[0].was||'') || (per && e!==(fields[1].was||''));
+  if(s && changed && !ask.length){
+    var days=Math.round((_rrDateObj(e||today)-_rrDateObj(s))/86400000);
+    if(days>366) ask.push(e ? ('That period is '+days+' days long ('+long(s)+' to '+long(e)+').') : (fields[0].label+' is more than a year ago ('+long(s)+').'));
+  }
+  return ask.length ? !confirm(ask.join('\n')+'\n\nIs that right?') : false;
 }
 function _rrDateObj(iso){
   var m = String(iso||'').match(/^(\d{4})-(\d{2})-(\d{2})/);
@@ -59727,7 +59901,7 @@ async function _apRpSaveNow(p){
   if(!i) return;
   var s = g(p+'-rstart'), e = g(p+'-rend'), u = g(p+'-runit');
   var v = { start: s ? (s.value||'') : '', end: e ? (e.value||'') : '', unit: u ? (u.value||'').trim() : '' };
-  if(v.start && v.end && v.start > v.end){ alert('The rental period start is after the end.'); return; }
+  if(kmiRentalDateStop([{ id:p+'-rstart', label:'Rental start', was:i.rentalPeriodStart },{ id:p+'-rend', label:'Rental end', was:i.rentalPeriodEnd }], { period:true })) return;   // PAGEFIX6
   var any = !!(v.start || v.end || v.unit);
   var who = _currentUser ? (_currentUser.email || '') : '';
   var patch = { rental_period_start: v.start || null, rental_period_end: v.end || null, rental_unit_no: v.unit || null,
@@ -60484,7 +60658,6 @@ function renderApApprovals(){
   // distinct values for the selects, from the scoped set
   function uniq(a){ var o={},out=[]; a.forEach(function(v){ if(v!=null&&v!==''&&!o[v]){o[v]=1;out.push(v);} }); return out.sort(); }
   var vens=uniq(base.map(function(i){return apVendorDisplayName(i)||i.vendorName;}));
-  var jobs=uniq(base.reduce(function(acc,i){ acc.push(i.jobNo); _apInvLines(i).forEach(function(l){acc.push(l.jobNo);}); return acc; },[]));
   var clss=(db.costClasses||[]).filter(function(c){return c.active!==false;}).map(function(c){return c.classNo;});
   if(!clss.length) clss=uniq(base.reduce(function(acc,i){ _apInvLines(i).forEach(function(l){acc.push(l.costClass);}); return acc; },[]));
   var codes=(db.costCodes||[]).filter(function(c){return c.active!==false;}).map(function(c){return c.code;});
@@ -60498,7 +60671,7 @@ function renderApApprovals(){
   var filters='<div style="background:#fff;border:1px solid #e7e9f0;border-radius:9px;padding:12px 14px;margin-bottom:16px;display:flex;gap:10px 12px;flex-wrap:wrap;align-items:flex-end">'+
     '<div style="display:flex;flex-direction:column;gap:3px"><label style="font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:#9aa0b4">Vendor</label>'+sel('ap-f-ven','All vendors',vens,_apReg.ven)+'</div>'+
     '<div style="display:flex;flex-direction:column;gap:3px"><label style="font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:#9aa0b4">Invoice #</label><input id="ap-f-no" oninput="_apRegOnFilter()" value="'+apEsc(_apReg.no)+'" placeholder="search\u2026" style="border:1px solid #d8dce6;border-radius:6px;padding:6px 8px;font-size:12.5px;min-width:120px"></div>'+
-    '<div style="display:flex;flex-direction:column;gap:3px"><label style="font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:#9aa0b4">Job</label>'+sel('ap-f-job','All jobs',jobs,_apReg.job)+'</div>'+
+    '<div style="display:flex;flex-direction:column;gap:3px"><label style="font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:#9aa0b4">Job</label>'+_apJobFilterHtml('ap-f-job','_apRegOnFilter',base,_apReg.job)+'</div>'+
     '<div style="display:flex;flex-direction:column;gap:3px"><label style="font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:#9aa0b4">Cost code</label><input id="ap-f-code" list="ap-f-code-list" oninput="_apRegOnFilter()" value="'+apEsc(_apReg.code)+'" placeholder="all / search\u2026" style="border:1px solid #d8dce6;border-radius:6px;padding:6px 8px;font-size:12.5px;min-width:130px"><datalist id="ap-f-code-list">'+codes.map(function(c){return '<option value="'+apEsc(c)+'">';}).join('')+'</datalist></div>'+
     '<div style="display:flex;flex-direction:column;gap:3px"><label style="font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:#9aa0b4">Class</label>'+sel('ap-f-cls','All classes',clss,_apReg.cls)+'</div>'+
     '<div style="display:flex;flex-direction:column;gap:3px"><label style="font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:#9aa0b4">Approver</label><select id="ap-f-appr" onchange="_apRegOnFilter()" style="border:1px solid #d8dce6;border-radius:6px;padding:6px 8px;font-size:12.5px;min-width:140px">'+apprOpts+'</select></div>'+
@@ -67246,6 +67419,13 @@ var SCH_DEFAULT_WORKDAYS = [false, true, true, true, true, true, false]; // Sun.
 function _schNewId(pfx) {
   return pfx + '-' + Date.now().toString(36) + '-' + (++_schIdSeq).toString(36);
 }
+// PAGEFIX6: the same counter for AP history, equipment moves and equipment
+// invoices. Those took a random number out of 1,000 on top of the clock, and an
+// export or batch confirm writes a hundred entries in one instant: some got the
+// same ID and were refused. The clock stays readable at the front (_apLogTs
+// reads it) and the tail keeps two people's tabs apart.
+var _kmiTabTag = Math.random().toString(36).slice(2, 6);
+function kmiRowId(pfx) { return pfx + Date.now() + '-' + (++_schIdSeq).toString(36) + '-' + _kmiTabTag; }
 function _schNextSeq() {
   var mx = 0;
   _schTasks.forEach(function(t){ if ((Number(t.seq) || 0) > mx) mx = Number(t.seq) || 0; });
@@ -69034,7 +69214,9 @@ function _laBuildPdf() {
           var col = done ? DONE : (gc ? GC : AC);
           doc.setFillColor(col[0], col[1], col[2]); doc.rect(cx, y + 2, dayW, rowH - 4, 'F');
           if (dd === firstWd) { doc.setFontSize(5.2); doc.setTextColor(255, 255, 255);
-            doc.text(done ? '\u2713' : ((Number(t.pct) || 0) + '%'), cx + dayW / 2, y + 9, { align: 'center' }); }
+            // PAGEFIX6: Helvetica has no check mark. '4' in ZapfDingbats, a font every PDF reader has, is one.
+            if (done) { doc.setFont('zapfdingbats', 'normal'); doc.setFontSize(7); doc.text('4', cx + dayW / 2, y + 10, { align: 'center' }); doc.setFont('helvetica', 'normal'); }
+            else doc.text((Number(t.pct) || 0) + '%', cx + dayW / 2, y + 9, { align: 'center' }); }
         }
         doc.setDrawColor(LINE[0], LINE[1], LINE[2]); doc.line(cx, y, cx, y + rowH);
       }
@@ -71009,7 +71191,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-29-TMPROD1';   // TMPROD1: T&M ticket hours count in production tracking, in a section of their own, was 2026-12-29-SELECT1
+var KMI_BUILD = '2026-12-29-PAGEFIX6';   // PAGEFIX6: six road map fixes (bid-proposal links saved, AP invoices tied to jobs, rental dates checked, statements as PDF, unique log IDs, look-ahead check mark), was 2026-12-29-TMPROD1
 
 var _kmiSessionId = (function(){
   try {
@@ -74431,6 +74613,23 @@ function _bf2Baseline(keys, kept) {
   });
 }
 
+// PAGEFIX6: opportunities with no proposal on them although a proposal names
+// them. One proposal must point back, or it is left alone. It is certain
+// ('sure', so worth saving) only if no other opportunity holds that proposal.
+function _kmiOppLinkRepairs() {
+  var held = {}, back = {}, out = [];
+  (db.opportunities || []).forEach(function(o){ if (o.proposalId) held[String(o.proposalId)] = true; });
+  (db.proposals || []).forEach(function(p){
+    if (p.opportunityId == null || p.opportunityId === '' || !p.id) return;
+    var k = String(p.opportunityId); (back[k] = back[k] || []).push(p.id);
+  });
+  (db.opportunities || []).forEach(function(o){
+    var c = o.proposalId ? null : back[String(o.id)];
+    if (c && c.length === 1) out.push({ opp: o, pid: c[0], sure: !held[String(c[0])] });
+  });
+  return out;
+}
+
 // VG1 snapshot that leaves rows kept local on their previous base, so a
 // later version conflict still reports exactly what this session changed.
 function _bf2VgSnap(k, kept) {
@@ -75186,29 +75385,12 @@ async function _bf2PullImpl() {
     showSBResult('\u2714 Data loaded from Supabase (' + db.customers.length + ' customers, ' + db.opportunities.length + ' opportunities)', true);
 
     // ── Self-heal: single-candidate opportunity → proposal reverse-link ──
-    // Some cloud opportunity rows carry a blank proposal_id even though exactly
-    // one proposal points back at them (proposal.opportunityId === opp.id).
-    // Repair that reverse-link in memory on each load so the Opportunities /
-    // Proposals UI shows the tie. In-memory only — this runs after the
-    // localStorage cache write and issues no saveDB / Supabase upsert, so the
-    // fix never persists and is re-derived fresh on every load. Ambiguous cases
-    // (a blank opp matched by more than one candidate proposal) are left alone.
-    (function _healOppProposalLinks() {
-      var _healed = 0;
-      (db.opportunities || []).forEach(function(opp) {
-        if (opp.proposalId) return;                 // already linked — leave as-is
-        var oid = String(opp.id);
-        var cands = (db.proposals || []).filter(function(p) {
-          return String(p.opportunityId) === oid;
-        });
-        if (cands.length === 1) {                    // exactly one candidate → heal
-          opp.proposalId = cands[0].id;
-          _healed++;
-        }
-        // cands.length > 1 → ambiguous, skip;  0 → nothing to link
-      });
-      if (_healed) console.log('Reverse-linked ' + _healed + ' opportunity\u2192proposal pair(s) in memory.');
-    })();
+    // PAGEFIX6: a certain repair is saved, further down, once this load is the
+    // baseline: a change made before that point counts as "already in the
+    // cloud" and is never sent. What isn't certain, or can't be saved by this
+    // person, is only shown, as before.
+    var _oppLinkSave = hasFull('bid-opportunities');
+    _kmiOppLinkRepairs().forEach(function(x){ if (!(_oppLinkSave && x.sure)) x.opp.proposalId = x.pid; });
 
     // -- Integrity warning: duplicate IDs and crossed opportunity->proposal links --
     // Diagnostic only; nothing is mutated or written. Duplicate IDs make
@@ -75251,7 +75433,10 @@ async function _bf2PullImpl() {
     _ku.hold = false;   // BSTORE1
     _bf2VgSnap('tmTickets', _bf2KeptCore); _bf2VgSnap('cors', _bf2KeptCore);   // VG1
     _bf2VgSnap('opportunities', _bf2KeptCore);   // OGUARD1
-    saveDB(true);   // PAGEFIX8
+    var _oppLinksFixed = _oppLinkSave ? _kmiOppLinkRepairs().filter(function(x){ return x.sure; }) : [];   // PAGEFIX6
+    _oppLinksFixed.forEach(function(x){ x.opp.proposalId = x.pid; });
+    if (_oppLinksFixed.length) console.log('[links] saving ' + _oppLinksFixed.length + ' repaired opportunity\u2192proposal link(s): ' + _oppLinksFixed.map(function(x){ return x.opp.id + '\u2192' + x.pid; }).join(', '));
+    saveDB(!_oppLinksFixed.length);   // PAGEFIX8: quiet unless a link was repaired
     _kmiCoreLoaded = true;   // PAGEFIX8
     if (_kmiPullStats) _kmiPullStats.coreMs = Date.now() - _kmiPullStats.t0;
     _kuCore();   // BSTORE1
