@@ -61473,6 +61473,27 @@ async function _vendorSaveRentalHints(id, vals){
 // ── Rental Review page ──────────────────────────────────────────────────
 var _rrRows = [], _rrTab = 'detail', _rrLoaded = false, _rrBusy = false;
 var _rrF = { q:'', vendor:'', type:'', nopay:false, newwk:false, review:false, flags:false };
+// RENTCUT1: the view marks each row current, replaced (a later invoice carries the
+// same rental on) or ended (over 45 days ago). _rrAll holds every row, _rrRows the
+// ones on the page. Without the view's list_status column every row is current.
+var _rrAll = [], _rrOlder = false;
+function _rrIsOlder(r){ return r.list_status==='replaced' || r.list_status==='ended'; }
+function _rrPick(){
+  _rrRows = _rrOlder ? _rrAll : _rrAll.filter(function(r){ return !_rrIsOlder(r); });
+  if(_rrF.vendor && !_rrRows.some(function(r){ return r.vendor===_rrF.vendor; })) _rrF.vendor = '';
+}
+function _rrShowOlder(on){ _rrOlder = !!on; _rrPick(); _rrRender(); }
+function _rrOlderHtml(){
+  var shown = {}, off = {}, ended = {};
+  _rrAll.forEach(function(r){ if(!_rrIsOlder(r)) shown[r.invoice_id]=1; });
+  _rrAll.forEach(function(r){ if(!shown[r.invoice_id]){ off[r.invoice_id]=1; if(r.list_status==='ended') ended[r.invoice_id]=1; } });
+  var n = Object.keys(off).length, e = Object.keys(ended).length;
+  if(!n) return '';
+  return '<div style="display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;font-size:12px;color:#555;margin-bottom:12px"><span>'+
+    (_rrOlder ? ('Showing '+n+' older invoice'+(n===1?'':'s')+' too. The Flags column on Detail says why each one is usually left off.')
+      : (n+' older invoice'+(n===1?' is':'s are')+' not shown'+(e ? (', '+e+' of them for rentals that ended over 45 days ago with no newer invoice') : '')+'.'))+
+    '</span><button class="btn btn-sm" aria-pressed="'+_rrOlder+'" onclick="_rrShowOlder('+(!_rrOlder)+')">'+(_rrOlder?'Hide older invoices':'Show older invoices')+'</button></div>';
+}
 
 function _rrBanner(kind, html){
   var b = g('rr-banner'); if(!b) return;
@@ -61503,7 +61524,7 @@ async function renderRentalReview(){
       if(!r.data || r.data.length < page) break;
       from += page;
     }
-    _rrRows = all;
+    _rrAll = all; _rrPick();   // RENTCUT1
     await _rrLoadJobNotes();
     await _rrLoadLastSend();
     await _rrLoadPayroll();
@@ -61525,6 +61546,8 @@ function _rrFlags(r){
   if(r.invoice_date_missing) f.push('No invoice date (received date used)');
   if(r.period_source==='needs_review') f.push('Period: '+(r.period_note||'needs review'));
   if(r.period_source==='missing') f.push('Period not read');
+  if(r.list_status==='replaced') f.push('Newer invoice: '+(r.replaced_by||'yes'));   // RENTCUT1
+  if(r.list_status==='ended') f.push('Rental ended over 45 days ago');
   return f;
 }
 function _rrIsReview(r){ return r.period_source==='needs_review' || r.period_source==='missing'; }
@@ -61594,7 +61617,7 @@ function _rrRender(){
     if(r.rental_end && r.rental_end >= today && r.rental_end <= in7Iso) ending++;
     if(_rrIsReview(r)) review++;
   });
-  var wk = rows.length ? (_rrFmtDate(rows[0].payroll_week_start)+' \u2013 '+_rrFmtDate(rows[0].payroll_week_end)) : '';
+  var wk = _rrAll.length ? (_rrFmtDate(_rrAll[0].payroll_week_start)+' \u2013 '+_rrFmtDate(_rrAll[0].payroll_week_end)) : '';
   var sub = g('rr-sub'); if(sub) sub.textContent = 'Equipment & scaffold on rent \u00b7 as of '+_rrFmtDate(today)+(wk?(' \u00b7 payroll week '+wk):'')+_rrLastSendText();
 
   function card(label, val, note, color){
@@ -61606,7 +61629,7 @@ function _rrRender(){
     card('No payroll last week', _rrMoney(npAmt), Object.keys(npJobs).length+' jobs', '#A32D2D')+
     card('Period ends in 7 days', String(ending), 'call off or renew', '#7a5f1f')+
     card('Period needs review', String(review), 'not read, or failed checks', '#3A4478')+
-  '</div>';
+  '</div>' + _rrOlderHtml();   // RENTCUT1
 
   var tabs = [['project','By Project'],['detail','Detail'],['vendor','Vendor Totals']];
   if(hasFull('ap-invoices')) tabs.push(['notes','Layout Notes']);
@@ -61655,7 +61678,7 @@ function _rrDetailHtml(){
     var src = r.period_source==='extracted' ? '<div style="font-size:10px;color:#3B6D11">read from invoice</div>'
             : r.period_source==='ap_entered' ? '<div style="font-size:10px;color:#3A4478">entered by AP</div>'
             : '<div style="font-size:10px;color:#8a5a00;font-weight:600">needs review</div>';
-    h += '<tr style="border-top:1px solid #eee;vertical-align:top">'+
+    h += '<tr style="border-top:1px solid #eee;vertical-align:top'+(_rrIsOlder(r)?';background:#f5f5f5':'')+'">'+
       '<td style="padding:7px 9px;white-space:nowrap">'+_rrEsc(r.vendor)+'</td>'+
       '<td style="padding:7px 9px">'+_rrEsc(r.job_no)+'</td>'+
       '<td style="padding:7px 9px;min-width:170px">'+_rrEsc(r.project)+'</td>'+
@@ -61738,7 +61761,7 @@ function _rrVendorHtml(){
 }
 
 function _rrNotesHtml(){
-  var vs = _rrVendors(_rrRows);
+  var vs = _rrVendors(_rrAll);   // RENTCUT1: every vendor keeps its note, shown or not
   var h = '<div style="font-size:12px;color:#555;margin-bottom:10px;max-width:820px;line-height:1.6">Tell the AP reader where each rental vendor prints the rental period and unit #. '+
     'Notes apply to every invoice from that vendor, including emailed ones. After adding a note, filter Detail to that vendor and use <b>Re-read rental periods</b>.</div>';
   h += _rrGlEditorHtml();
@@ -61886,12 +61909,12 @@ async function _rrSetStatus(projectId, val){
     .update({ rental_site_status: val || null, rental_site_status_at: new Date().toISOString(), rental_site_status_by: who })
     .eq('id', projectId);
   if(r && r.error){ _rrBanner('error','Could not save project status: '+_rrEsc(r.error.message)); return; }
-  _rrRows.forEach(function(x){ if(String(x.project_id)===String(projectId)) x.project_status = val || null; });
+  _rrAll.forEach(function(x){ if(String(x.project_id)===String(projectId)) x.project_status = val || null; });
   _rrRender();
 }
 async function _rrSetAction(key, field, val){
   if(!requireFull('rental-review','update rentals')) return;
-  var row = _rrRows.find(function(x){ return x.rental_key===key; });
+  var row = _rrAll.find(function(x){ return x.rental_key===key; });
   var cur = { action: row ? (row.action||null) : null, notes: row ? (row.notes||null) : null };
   cur[field] = (String(val||'').trim()) || null;
   var r = await supabaseClient.from('kmi_rental_actions').upsert({
@@ -61899,7 +61922,7 @@ async function _rrSetAction(key, field, val){
     updated_at:new Date().toISOString(), updated_by:(_currentUser?(_currentUser.email||''):'')
   }, { onConflict:'rental_key' });
   if(r && r.error){ _rrBanner('error','Could not save: '+_rrEsc(r.error.message)); return; }
-  _rrRows.forEach(function(x){ if(x.rental_key===key){ x.action = cur.action; x.notes = cur.notes; } });
+  _rrAll.forEach(function(x){ if(x.rental_key===key){ x.action = cur.action; x.notes = cur.notes; } });
   if(field==='action') _rrRender();
 }
 async function _rrSetJobNote(jobNo, val){
@@ -61987,7 +62010,7 @@ async function _rrExport(){
   try{
     var resp = await fetch(normalizeSBUrl(creds.url) + '/functions/v1/rental-weekly-report', { method:'POST',
       headers:{ 'Content-Type':'application/json', 'apikey':creds.key, 'Authorization':'Bearer '+kmiAuthToken(creds.key) },
-      body: JSON.stringify({ mode:'export' }) });
+      body: JSON.stringify({ mode:'export', older:_rrOlder }) });
     var data = await resp.json().catch(function(){ return null; });
     if(!resp.ok || !data || !data.ok || !data.base64) throw new Error((data && data.error) || ('status '+resp.status));
     var bin = atob(data.base64), u8 = new Uint8Array(bin.length);
@@ -62006,7 +62029,7 @@ function _rrExportLocal(){
   if(!_rrRows.length){ alert('Nothing to export yet.'); return; }
   var today = _rrTodayIso(), money = '$#,##0.00;($#,##0.00);"-"', dfmt = 'm/d/yyyy';
   var wk = _rrFmtDate(_rrRows[0].payroll_week_start)+' \u2013 '+_rrFmtDate(_rrRows[0].payroll_week_end);
-  var src = 'Source: KMI.Build AP module (rental classes 5/60/9/7 + rental GL accounts, invoices dated last 60 days, not voided) + Foundation payroll sync. Prev payroll week = '+wk+'.';
+  var src = 'Source: KMI.Build AP module (rental classes 5/60/9/7 + rental GL accounts, invoices dated last 60 days, not voided) + Foundation payroll sync. Prev payroll week = '+wk+'.'+(_rrOlder?' Older invoices included.':'');
   var notesByJob = {}; _rrJobNotes.forEach(function(n){ notesByJob[n.rental_key.slice(4)] = n.notes||''; });
   function sheet(title, head, body, foot, widths, moneyCols, dateCols){
     var aoa = [[title], ['Report date:', _rrDateObj(today)], [src], head].concat(body);
@@ -72756,7 +72779,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2027-01-01-ALLOW1';   // ALLOW1: contract allowances, and CORs billed against them, was 2026-12-30-VGROWS1
+var KMI_BUILD = '2027-01-01-RENTCUT1';   // RENTCUT1: Rental Review shows the latest invoice per rental, was 2027-01-01-ALLOW1
 
 var _kmiSessionId = (function(){
   try {

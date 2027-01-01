@@ -10,6 +10,9 @@
 //   tabs and columns as the app's Export to Excel (Summary, Detail, Vendor
 //   Totals). Data comes from kmi_rental_report_rows, the same view the
 //   Rental Review page reads, so the email can never disagree with the app.
+//   RENTCUT1 (Jan 2027): only the latest invoice for each rental, with a rental
+//   end in the last 45 days. The view says which (list_status). The email counts
+//   what was left off, and Rental Review can show it.
 //
 // WHO GETS WHAT (decided Oct 2026)
 //   Admin and Accounting: every rental, including Shop / Overhead.
@@ -173,7 +176,21 @@ function flags(r: any): string[] {
   if (r.invoice_date_missing) f.push("No invoice date (received date used)");
   if (r.period_source === "needs_review") f.push("Period: " + (r.period_note || "needs review"));
   if (r.period_source === "missing") f.push("Period not read");
+  if (r.list_status === "replaced") f.push("Newer invoice: " + (r.replaced_by || "yes"));
+  if (r.list_status === "ended") f.push("Rental ended over 45 days ago");
   return f;
+}
+// RENTCUT1: an older invoice is one the view marks replaced or ended. Without the
+// view's list_status column, every row counts as current.
+const isOlder = (r: any) => r.list_status === "replaced" || r.list_status === "ended";
+function olderNote(all: any[]): string {
+  const shown = new Set(all.filter((r) => !isOlder(r)).map((r) => r.invoice_id));
+  const off = all.filter((r) => !shown.has(r.invoice_id));
+  const n = new Set(off.map((r) => r.invoice_id)).size;
+  const e = new Set(off.filter((r) => r.list_status === "ended").map((r) => r.invoice_id)).size;
+  if (!n) return "";
+  return `${n} older invoice${n === 1 ? " is" : "s are"} left off` +
+    (e ? `, ${e} of them for rentals that ended over 45 days ago with no newer invoice` : "") + ".";
 }
 const isReview = (r: any) => r.period_source === "needs_review" || r.period_source === "missing";
 const sortRows = (a: any, b: any) =>
@@ -543,8 +560,8 @@ async function buildStyledWorkbook(sheets: SheetSpec[], opts: { title: string; w
 }
 
 // ── Excel: same tabs and columns as the app's Rental Review export ─────────
-async function buildWorkbook(rows: any[], jobNotes: Record<string, string>, todayIso: string, wkLabel: string, scopeLabel: string, payrollNote = "") {
-  const source = (payrollNote ? payrollNote.toUpperCase() + "  " : "") + "Source: KMI.Build AP module (rental classes 5/60/9/7 + rental GL accounts, invoices dated last 60 days, not voided) + Foundation payroll sync. Payroll week " + wkLabel + ".";
+async function buildWorkbook(rows: any[], jobNotes: Record<string, string>, todayIso: string, wkLabel: string, scopeLabel: string, payrollNote = "", older = "") {
+  const source = (payrollNote ? payrollNote.toUpperCase() + "  " : "") + "Source: KMI.Build AP module (rental classes 5/60/9/7 + rental GL accounts, invoices dated last 60 days, not voided) + Foundation payroll sync. Payroll week " + wkLabel + "." + (older ? " " + older : "");
   const jobs = jobsOf(rows);
   const pT = jobs.reduce((a: number[], j: any) => { a[0] += j.n; a[1] += j.eq; a[2] += j.sc; return a; }, [0, 0, 0]);
   const dRows = rows.slice().sort(sortRows);
@@ -579,7 +596,7 @@ async function buildWorkbook(rows: any[], jobNotes: Record<string, string>, toda
 }
 
 // ── Email body ──────────────────────────────────────────────────────────────
-function buildEmail(rows: any[], scopeLabel: string, todayIso: string, wkLabel: string, fileName: string, payrollNote = "") {
+function buildEmail(rows: any[], scopeLabel: string, todayIso: string, wkLabel: string, fileName: string, payrollNote = "", older = "") {
   const in7 = addDays(todayIso, 7);
   let total = 0, npAmt = 0; const invs: Record<string, 1> = {}, jobs: Record<string, 1> = {}, npJobs: Record<string, 1> = {};
   for (const r of rows) {
@@ -636,6 +653,7 @@ function buildEmail(rows: any[], scopeLabel: string, todayIso: string, wkLabel: 
     section("New this week", "#1E2448", "", fresh, "No new rental invoices since the last report.") +
     `<div style="margin:22px 22px 0;background:#f4f5f8;border:1px solid #dde0e8;padding:12px 14px;font-size:12px;line-height:1.6">` +
       `<b>Attached:</b> ${esc(fileName)} \u2014 By Project, Detail (all ${rows.length} rows, every column), Vendor Totals<br>` +
+      (older ? `${esc(older)} Rental Review can show them.<br>` : "") +
       `<a href="${APP_URL}/#rental-review" style="color:#2A3260">Open Rental Review in KMI.Build</a> to set Project Status and Action \u2014 they carry into next week\u2019s report.</div>` +
     `<div style="padding:16px 22px 22px;font-size:10.5px;color:#555;line-height:1.6">Amount is the rental portion of each invoice only. Rental periods are read from each vendor\u2019s invoice. PR Wk / PR Mo = payroll posted in Foundation for that job last week / this month (n/a for Shop / Overhead). Voided invoices excluded; credits show as negatives.<br>Sent automatically each week from KMI.Build: Wednesday afternoon once payroll posts, Thursday 9 AM at the latest.</div>` +
     `</div></div>`;
@@ -649,7 +667,7 @@ function buildEmail(rows: any[], scopeLabel: string, todayIso: string, wkLabel: 
     "", `ENDS IN 7 DAYS (${ending.length})`, ...ending.slice(0, SECTION_MAX).map(line),
     "", `PERIOD NEEDS REVIEW (${review.length})`, ...review.slice(0, SECTION_MAX).map(line),
     "", `NEW THIS WEEK (${fresh.length})`, ...fresh.slice(0, SECTION_MAX).map(line),
-    "", `Full detail is in the attached ${fileName}.`, `Rental Review: ${APP_URL}/#rental-review`,
+    "", `Full detail is in the attached ${fileName}.`, ...(older ? [`${older} Rental Review can show them.`] : []), `Rental Review: ${APP_URL}/#rental-review`,
   ].join("\n");
 
   return { html, text, counts: { rows: rows.length, total: Math.round(total * 100) / 100, nopay: nopay.length, ending: ending.length, review: review.length, fresh: fresh.length } };
@@ -782,13 +800,16 @@ Deno.serve(async (req: Request) => {
     if (exportMode) {
       // The app's Export to Excel: the full report (what the page shows) for anyone who can open the page.
       if (!person) return json({ ok: false, error: "Sign in required" }, 401);
-      const rowsX = await restAll("kmi_rental_report_rows?select=*");
+      const everyX = await restAll("kmi_rental_report_rows?select=*");
+      const withOlder = body?.older === true;                       // the page is showing older invoices too
+      const rowsX = withOlder ? everyX : everyX.filter((r) => !isOlder(r));
       for (const r of rowsX) r._new = !!r.new_this_week;
       const notesX = await rest("kmi_rental_actions?select=rental_key,notes&rental_key=like.job:*");
       const jn: Record<string, string> = {};
       for (const n of notesX || []) jn[String(n.rental_key).slice(4)] = n.notes || "";
-      const wk = rowsX.length ? `${fmtDate(rowsX[0].payroll_week_start)} \u2013 ${fmtDate(rowsX[0].payroll_week_end)}` : "";
-      const x = await buildWorkbook(rowsX, jn, now.date, wk, "all jobs", payrollNoteFor(await payrollStatus(), wk));
+      const wk = everyX.length ? `${fmtDate(everyX[0].payroll_week_start)} \u2013 ${fmtDate(everyX[0].payroll_week_end)}` : "";
+      const x = await buildWorkbook(rowsX, jn, now.date, wk, "all jobs", payrollNoteFor(await payrollStatus(), wk),
+        withOlder ? "Older invoices included." : olderNote(everyX));
       return json({ ok: true, fileName: `KMI_Rental_Review_${now.date}.xlsx`, base64: bytesToBase64(x), rows: rowsX.length });
     }
     if (preview) {
@@ -817,7 +838,8 @@ Deno.serve(async (req: Request) => {
     const windowStart = sends && sends[0] ? sends[0].window_end : new Date(Date.now() - 7 * 86400000).toISOString();
     const windowEnd = new Date().toISOString();
 
-    const rows = await restAll("kmi_rental_report_rows?select=*");
+    const every = await restAll("kmi_rental_report_rows?select=*");
+    const rows = every.filter((r) => !isOlder(r));
     for (const r of rows) r._new = !!r.new_this_week;
     const notes = await rest("kmi_rental_actions?select=rental_key,notes&rental_key=like.job:*");
     const jobNotes: Record<string, string> = {};
@@ -825,7 +847,7 @@ Deno.serve(async (req: Request) => {
     const projects = await restAll("kmi_projects?select=id,number,kmi_assignments");
     const users = await rest("kmi_users?select=id,first_name,last_name,email,role,status");
 
-    const wkLabel = rows.length ? `${fmtDate(rows[0].payroll_week_start)} \u2013 ${fmtDate(rows[0].payroll_week_end)}` : "";
+    const wkLabel = every.length ? `${fmtDate(every[0].payroll_week_start)} \u2013 ${fmtDate(every[0].payroll_week_end)}` : "";
     const payrollNote = payrollNoteFor(pay, wkLabel);
     const fileName = `KMI_Rental_Review_${now.date}.xlsx`;
 
@@ -840,12 +862,12 @@ Deno.serve(async (req: Request) => {
 
     const plan: any[] = recipients.map((u: any) => {
       const sc = scopeFor(u, rows, projects);
-      return { user: u, rows: sc.rows, label: sc.label };
+      return { user: u, rows: sc.rows, label: sc.label, older: olderNote(scopeFor(u, every, projects).rows) };
     });
 
     if (dry) {
       return json({ dryRun: true, central: now, payroll: pay, windowStart, rows: rows.length,
-        recipients: plan.map((p: any) => ({ email: p.user.email, role: p.user.role, scope: p.label, rows: p.rows.length,
+        recipients: plan.map((p: any) => ({ email: p.user.email, role: p.user.role, scope: p.label, rows: p.rows.length, older: p.older,
           total: Math.round(p.rows.reduce((s: number, r: any) => s + (Number(r.amount) || 0), 0) * 100) / 100 })) });
     }
 
@@ -870,8 +892,8 @@ Deno.serve(async (req: Request) => {
     // ── compose & send, one email per recipient (each with their own scope) ──
     let sent = 0; const failed: string[] = []; const detail: any[] = [];
     for (const p of plan) {
-      const mail = buildEmail(p.rows, p.label, now.date, wkLabel, fileName, payrollNote);
-      const xlsx = await buildWorkbook(p.rows, jobNotes, now.date, wkLabel, p.label, payrollNote);
+      const mail = buildEmail(p.rows, p.label, now.date, wkLabel, fileName, payrollNote, p.older);
+      const xlsx = await buildWorkbook(p.rows, jobNotes, now.date, wkLabel, p.label, payrollNote, p.older);
       const subject = (preview ? "[Preview] " : "") +
         `Rental Review \u2014 ${fmtDate(now.date)} \u00b7 ${money0(mail.counts.total)} on rent` +
         (mail.counts.nopay ? ` \u00b7 ${mail.counts.nopay} with no payroll` : "");
