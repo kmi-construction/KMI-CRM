@@ -2632,6 +2632,7 @@ body.kai-open #kai-panel{display:flex}
        "+ New COR" launches the standard type-picker with this project locked. -->
   <div id="nprj-tab-cors" style="display:none">
     <div id="nprj-cor-subtabs"></div>
+    <div class="card" id="nprj-alw-card" style="display:none"></div><!-- ALLOW1 -->
     <div class="card" id="nprj-cor-card">
       <div class="ch">
         <span class="ct">Change Orders</span>
@@ -3851,7 +3852,7 @@ body.kai-open #kai-panel{display:flex}
       <div class="fgr"><label>Customer</label><input id="ncor-customer-display" disabled style="background:#f5f5f5;color:#666"></div>
       <div class="fgr"><label>Attention *</label><select id="ncor-attention"><option value="">Select contact...</option></select></div>
       <div class="fgr"><label>GC ref #</label><input id="ncor-gc-ref" placeholder="GC's PCO / CE / PCI number (optional)"><div style="font-size:11px;color:#888;margin-top:4px">Used to match this COR when the owner&rsquo;s CO comes in.</div></div>
-      <div class="fgr"><label>Owner CO #</label><input id="ncor-customer-co-num" list="ncor-oco-dl" autocomplete="off" placeholder="Pick or type the owner's CO number" onfocus="ocoFillDatalist(ocoFormPid(),'ncor-oco-dl')" oninput="ocoCoNumInput(this,'ncor-customer-co-date',ocoFormPid())"><datalist id="ncor-oco-dl"></datalist><div style="font-size:11px;color:#888;margin-top:4px">Pick an owner CO already on this project or type a new number &mdash; the COR is linked to it when you save.</div><div id="ncor-oco-info" style="font-size:12px;margin-top:4px"></div></div>
+      <div class="fgr"><label>Owner CO #</label><input id="ncor-customer-co-num" list="ncor-oco-dl" autocomplete="off" placeholder="Pick or type the owner's CO number" onfocus="ocoFillDatalist(ocoFormPid(),'ncor-oco-dl')" oninput="ocoCoNumInput(this,'ncor-customer-co-date',ocoFormPid())"><datalist id="ncor-oco-dl"></datalist><div style="font-size:11px;color:#888;margin-top:4px">Pick an owner CO already on this project or type a new number &mdash; the COR is linked to it when you save.</div><div id="ncor-oco-info" style="font-size:12px;margin-top:4px"></div><div id="ncor-alw-info" style="font-size:12px;margin-top:4px"></div></div>
       <div class="fgr"><label>Owner CO date</label><input type="date" id="ncor-customer-co-date"><div style="font-size:11px;color:#888;margin-top:4px">The owner CO&rsquo;s date. It applies to every COR on that CO.</div></div>
       <div class="fgr full"><label id="ncor-desc-label">Description *</label><textarea id="ncor-desc" rows="3" placeholder="Describe the change being requested..."></textarea></div>
       <div class="fgr full" id="ncor-file-title-row"><label>File name <span style="color:#aaa;font-weight:400;text-transform:none;letter-spacing:0;font-size:10px">(SharePoint)</span></label><div style="display:flex;gap:6px;align-items:center"><input id="ncor-file-title" maxlength="80" placeholder="Short keywords, e.g. CB-17 Head and Jamb Patching" style="flex:1"><button type="button" class="btn btn-sm" id="ncor-file-title-ai" onclick="corFileTitleSuggestClick()" title="Suggest a file name from the description">&#10024; Suggest</button><button type="button" class="btn btn-sm btn-p" id="ncor-file-title-save" style="display:none" onclick="corFileTitleSaveClick()">Save name</button></div><div style="font-size:11px;color:#888;margin-top:4px">Names this COR&rsquo;s PDF in the project&rsquo;s SharePoint Change Orders folder. Left blank, it&rsquo;s filled in automatically when the COR goes Pending.</div></div><!-- CFILE1 -->
@@ -23391,6 +23392,7 @@ function prjCorSetSort(key) {
 function renderProjectCorList() {
   var el = g('nprj-cor-list-section'); if (!el) return;
   ocoRenderSubTabs();                                          // OCO2
+  alwRender();                                                 // ALLOW1
   if (_ocoSubTab === 'cos') { ocoRenderCoView(); return; }    // OCO2
   var newBtn = g('nprj-cor-new-btn');
   var logBtn = g('nprj-cor-log-btn');
@@ -23462,7 +23464,7 @@ function renderProjectCorList() {
       '<td style="padding:8px 10px;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + corEsc(c.description || '') + '">' + corEsc(c.description || '') + '</td>' +
       '<td style="padding:8px 10px">' + corFmtMoney(c.totalAmount || 0) + '</td>' +
       '<td style="padding:8px 10px">' + corStatusBadge(c) + '</td>' +
-      '<td style="padding:8px 10px;white-space:nowrap">' + ocoChipHtml(c) + '</td>' +   // OCO2
+      '<td style="padding:8px 10px;white-space:nowrap">' + (c.allowanceId && !c.customerCoNumber ? '' : ocoChipHtml(c)) + alwChipHtml(c) + '</td>' +   // OCO2, ALLOW1
       '<td style="padding:8px 10px">' + corEsc(creatorName) + '</td>' +
       '<td style="padding:8px 10px;white-space:nowrap">' + cfCorCellHtml(c, cfd) + cf2CorChipHtml(c) + '</td>' +   // CFILE1, CFILE2
       '<td style="padding:8px 10px;white-space:nowrap">' + actions + '</td>' +
@@ -26950,6 +26952,7 @@ function cf2TmCellHtml(t, d) {
 // The CSV chip beside a COR's own SharePoint pill.
 function cf2CorKind(c, d) {
   var s = cf2State(d.fnd[String(c.id)]);
+  if (corIsAgainst(c) && !corContractAmt(c) && (s === 'none' || s === 'skipped')) return 'na';   // ALLOW1
   if (s !== 'none') return s;
   var st = c.status || 'Draft';
   return st === (corIsBackCharge(c.corType) ? 'Approved' : 'Pending') ? 'notfiled' : 'na';
@@ -27050,7 +27053,8 @@ async function _cf2BuildLog(row) {
     var cu = await _cf2One('kmi_customers', pr.customer_id);
     if (cu) tables.customers = [fromSBCustomer(cu)];
   }
-  var doc = _cf2With(tables, function(){ return buildCorLogPDF(fromSBProject(pr), ['Approved', 'Pending'], true); });
+  var alws = (await alwFetch(row.r_ref_id)) || [];   // ALLOW1: a failed read stops this file, it is tried again
+  var doc = _cf2With(tables, function(){ return buildCorLogPDF(fromSBProject(pr), ['Approved', 'Pending'], true, alws); });
   if (!doc) throw new Error('The log could not be built');
   return { doc: doc };
 }
@@ -27060,6 +27064,7 @@ async function _cf2BuildFoundation(row) {
   if (!raw) return { skip: 'The COR was deleted.' };
   var c = fromSBCor(raw), bc = corIsBackCharge(c.corType), st = c.status || 'Draft';
   if (!(st === 'Approved' || (st === 'Pending' && !bc))) return { skip: 'The COR is ' + st + ' now.' };
+  if (corIsAgainst(c) && !corContractAmt(c)) return { skip: 'Billed against an allowance, so it isn\u2019t a change order in Foundation.' };   // ALLOW1
   var pr = await _cf2One('kmi_projects', raw.project_id);
   if (!pr) throw new Error('The COR\'s project could not be read');
   var p = fromSBProject(pr);
@@ -27768,6 +27773,7 @@ function ocoFormPid() {
 
 // Linked-CO line under the Owner CO # field on the COR form.
 function ocoFormInfo(c) {
+  alwFormInfo(c);   // ALLOW1
   var el = g('ncor-oco-info'); if (!el) return;
   if (!c || !c.ownerCoId) {
     el.innerHTML = (c && c.customerCoNumber) ? '<span style="color:#8A5A00">CO # not linked to an owner CO record yet. Re-type it (or pick from the list) and save to link it.</span>' : '';
@@ -27780,11 +27786,542 @@ function ocoFormInfo(c) {
     (Math.abs(v) >= 0.01 ? ' <span style="color:#8A5A00">(' + (v > 0 ? '+' : '') + corFmtMoney(v) + ' vs requested)</span>' : '');
 }
 
+// ═══════════════════════════════════════════════════════════════════════
+// ALLOW1: Contract allowances.
+// An allowance is money already inside the contract. A COR can be
+//   'against' an allowance: billed from it, and the contract doesn't change
+//   'change'              : an ordinary change order that also adds to or takes
+//                           from an allowance (a deduct line, a close-out COR)
+// Balances are always worked out from the CORs and never stored. The two COR
+// fields are server-owned: kmi_cor_set_allowance is the only way to set them.
+// Everything that totals change orders into a contract uses corContractAmt().
+// ═══════════════════════════════════════════════════════════════════════
+var _alwCache = {};     // pid -> { rows, off, promise }
+var _alwPick  = null;   // the choice on screen: { corId, use, id }
+var _alwBusy  = false;
+
+function alwCanEdit() { return hasFull('transition-cor'); }
+function corIsAgainst(c) { return !!c && c.allowanceUse === 'against'; }
+
+// What a COR puts in the contract. Against an allowance that is only the part,
+// if any, the customer put on a change order of their own.
+// CONTRACT1 (on hold) brings a function of this same name. If it goes in, keep
+// only this one and change its first return to:
+//   return Number((c.status === 'Approved' && c.approvedAmount != null) ? c.approvedAmount : c.totalAmount) || 0;
+function corContractAmt(c) {
+  if (!corIsAgainst(c)) return Number(c.totalAmount) || 0;
+  return (c.status || 'Draft') === 'Approved' ? (Number(c.approvedAmount) || 0) : 0;
+}
+
+// ── Data ──────────────────────────────────────────────────────────────
+// Throws on a failed read, so "could not read" never passes for "has none".
+async function alwFetch(pid) {
+  if (!supabaseClient) throw new Error('Allowances need the cloud connection.');
+  var r = await supabaseClient.from('kmi_allowances').select('*').eq('project_id', pid).order('id');
+  if (r.error) {
+    if (/^(PGRST205|42P01)$/.test(String(r.error.code || ''))) return null;   // database part not in place
+    throw new Error(r.error.message);
+  }
+  return (r.data || []).map(function(a){
+    return { id: a.id, projectId: a.project_id, name: a.name || '', amount: Number(a.amount) || 0, note: a.note || '', version: a.version };
+  });
+}
+async function alwLoad(pid, force) {
+  var k = String(pid), ent = _alwCache[k] || (_alwCache[k] = {});
+  if (ent.rows && !force && Date.now() - ent.at < 60000) return ent.rows;
+  if (ent.promise) return ent.promise;
+  alwCheckLoad(pid, ent);
+  ent.promise = alwFetch(pid).then(function(rows){ ent.off = (rows === null); ent.rows = rows || []; ent.at = Date.now(); ent.err = null; return ent.rows; });
+  try { return await ent.promise; } finally { ent.promise = null; }
+}
+// The job's budget for allowances in Foundation (cost class 45). Stays null when
+// it can't be read or this person can't see the job's budget: then no flag.
+function alwCheckLoad(pid, ent) {
+  ent.budget = null;
+  ent.checking = (async function(){
+    try {
+      var r = await supabaseClient.from('kmi_allowance_check').select('*').eq('project_id', pid);
+      if (r.error) throw r.error;
+      ent.budget = (r.data && r.data[0]) ? Number(r.data[0].budget) || 0 : null;
+    } catch (e) { console.warn('[alw] budget check', e && e.message ? e.message : e); }
+    var el = g('alw-check'); if (el && String(_editProjectId) === String(pid)) el.innerHTML = alwCheckHtml(pid);
+  })();
+}
+function alwCheckHtml(pid) {
+  var ent = _alwCache[String(pid)] || {}, rows = ent.rows || [], sum = corRound2(rows.reduce(function(s, a){ return s + a.amount; }, 0));
+  if (!rows.length || ent.budget === null || ent.budget === undefined || Math.abs(sum - ent.budget) < 1) return '';
+  return '<div style="background:#FFF8E1;border:0.5px solid #C8A84B;border-radius:6px;padding:9px 11px;font-size:12px;color:#7A5C00;margin-bottom:10px">These allowances come to <strong>' + corFmtMoney(sum) + '</strong>, but the job&rsquo;s budget in Foundation has ' +
+    (ent.budget ? '<strong>' + corFmtMoney(ent.budget) + '</strong>' : '<strong>nothing</strong>') + ' set aside for allowances (cost class 45). Job Cost takes what you bill off that budget, so the two should match.</div>';
+}
+function alwRows(pid) { var e = _alwCache[String(pid)]; return (e && e.rows) || []; }
+function alwOne(pid, id) { return alwRows(pid).filter(function(a){ return String(a.id) === String(id); })[0] || null; }
+
+// left = amount + change orders - used. skipId leaves one COR out, to show
+// what it would do.
+function alwBal(a, skipId) {
+  var b = { used: 0, moved: 0, pending: 0, cors: [], closing: null };
+  (db.cors || []).forEach(function(c){
+    if (String(c.allowanceId || '') !== String(a.id) || String(c.id) === String(skipId || '')) return;
+    var st = c.status || 'Draft', t = Number(c.totalAmount) || 0, has = c.approvedAmount !== null && c.approvedAmount !== undefined;
+    if (st === 'Voided' || st === 'Rejected') return;
+    b.cors.push(c);
+    if (corIsAgainst(c)) {
+      if (st === 'Approved') b.used += t - (has ? Number(c.approvedAmount) : 0);
+      else if (st === 'Pending') b.pending += t;
+    } else if (st === 'Approved') b.moved += has ? Number(c.approvedAmount) : t;
+    else b.closing = c;
+  });
+  ['used', 'moved', 'pending'].forEach(function(k){ b[k] = corRound2(b[k]); });
+  var net = corRound2(a.amount + b.moved - b.used);
+  b.left = Math.max(net, 0); b.over = Math.max(-net, 0);
+  return b;
+}
+
+function alwSigned(v) { return (v > 0 ? '+' : '') + corFmtMoney(v); }
+
+// ── The card on the Change Orders tab ─────────────────────────────────
+function alwRender() {
+  var card = g('nprj-alw-card'); if (!card) return;
+  var pid = _editProjectId, ent = _alwCache[String(pid || '')];
+  if (!pid || _ocoSubTab === 'cos' || !hasRead('view-cors') || (ent && ent.off)) { card.style.display = 'none'; return; }
+  if (!ent || (!ent.rows && !ent.err)) {
+    card.style.display = 'none';
+    alwLoad(pid).catch(function(e){ var x = _alwCache[String(pid)]; if (x) x.err = e.message || String(e); })
+      .then(function(){ if (String(_editProjectId) === String(pid)) { alwRender(); renderProjectCorList(); } });
+    return;
+  }
+  var rows = ent.rows || [], can = alwCanEdit();
+  if (ent.rows && Date.now() - ent.at > 60000 && !ent.promise) {   // someone else may have changed them
+    var was = JSON.stringify(ent.rows);
+    alwLoad(pid).then(function(now){ if (String(_editProjectId) === String(pid) && JSON.stringify(now) !== was) alwRender(); })
+      .catch(function(e){ console.warn('[alw]', e); ent.at = Date.now(); });
+  }
+  if (ent.err && !ent.rows) {
+    card.style.display = '';
+    card.innerHTML = '<div style="font-size:12px;color:#8A5A00">Could not read this job&rsquo;s allowances. <a href="#" onclick="alwRetry();return false">Try again</a></div>';
+    return;
+  }
+  if (!rows.length) {
+    card.style.display = can ? '' : 'none';
+    card.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">' +
+      '<span style="font-size:12px;color:#888">Does this contract include allowances? Add them here to bill CORs against them.</span>' +
+      '<button class="btn btn-sm" onclick="alwEdit()">+ Add allowance</button></div>';
+    return;
+  }
+  card.style.display = '';
+  card.innerHTML = '<div class="ch"><span class="ct">Allowances in the contract</span>' +
+    (can ? '<button class="btn btn-sm" onclick="alwEdit()">+ Add allowance</button>' : '') + '</div>' +
+    '<div id="alw-check">' + alwCheckHtml(pid) + '</div>' +
+    rows.map(function(a, i){ return alwRowHtml(a, can, i === 0); }).join('');
+}
+function alwRetry() { delete _alwCache[String(_editProjectId)]; alwRender(); }
+
+function alwRowHtml(a, can, first) {
+  var b = alwBal(a), pool = corRound2(a.amount + b.moved);
+  var fig = function(label, val, col) {
+    return '<div style="min-width:104px"><div style="font-size:11px;color:#888">' + label + '</div>' +
+      '<div style="font-size:14px;font-weight:600;font-variant-numeric:tabular-nums;color:' + (col || '#222') + '">' + val + '</div></div>';
+  };
+  var pct = pool > 0 ? Math.min(100, Math.max(0, b.used / pool * 100)) : (b.used > 0 ? 100 : 0);
+  var act = '';
+  if (can) {
+    if (b.closing) act = '<span style="font-size:12px;color:#666">' + alwCorLink(b.closing) + ' (' + corEsc(b.closing.status || 'Draft') + ') will change it by ' + alwSigned(Number(b.closing.totalAmount) || 0) + '</span>';
+    else if (b.over > 0) act = '<button class="btn btn-sm btn-p" onclick="alwClose(' + Number(a.id) + ')">Draft the add</button>';
+    else if (b.left > 0) act = '<button class="btn btn-sm" onclick="alwClose(' + Number(a.id) + ')" title="Draft the credit for what wasn\'t used">Close out</button>';
+    act += ' <button class="btn btn-sm" onclick="alwEdit(' + Number(a.id) + ')">Edit</button>';
+  }
+  var billed = b.cors.filter(corIsAgainst), moves = b.cors.filter(function(c){ return !corIsAgainst(c) && c.status === 'Approved'; });
+  var list = billed.concat(moves).map(function(c){
+    return '<span style="white-space:nowrap">' + alwCorLink(c) + ' ' + corFmtMoney(c.totalAmount || 0) + ((c.status || 'Draft') === 'Approved' ? '' : ' <span style="color:#888">(' + corEsc((c.status || 'Draft').toLowerCase()) + ')</span>') + '</span>';
+  }).join(' &middot; ');
+  return '<div style="' + (first ? '' : 'border-top:1px solid #eee;margin-top:12px;') + 'padding-top:' + (first ? '2' : '12') + 'px">' +
+    '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px 12px;flex-wrap:wrap">' +
+      '<div style="min-width:0"><strong style="font-size:14px;color:var(--kmi)">' + corEsc(a.name) + '</strong>' +
+        (a.note ? '<div style="font-size:12px;color:#888">' + corEsc(a.note) + '</div>' : '') + '</div>' +
+      '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">' + act + '</div></div>' +
+    '<div style="display:flex;gap:10px 26px;flex-wrap:wrap;margin-top:8px">' +
+      fig('Original', corFmtMoney(a.amount)) + (Math.abs(b.moved) >= 0.01 ? fig('Change orders', alwSigned(b.moved)) : '') +
+      fig('Used', corFmtMoney(b.used)) + (b.over > 0 ? fig('Over', corFmtMoney(b.over), '#A32D2D') : fig('Left', corFmtMoney(b.left), '#3B6D11')) + '</div>' +
+    '<div style="height:5px;border-radius:3px;background:#eee;margin-top:8px;overflow:hidden"><div style="height:5px;width:' + pct.toFixed(1) + '%;background:' + (b.over > 0 ? '#A32D2D' : 'var(--kmi)') + '"></div></div>' +
+    (b.over > 0 ? '<div style="font-size:12px;color:#7A2E2E;margin-top:6px">' + corFmtMoney(b.over) + ' went past the allowance and waits as an add. It isn&rsquo;t in the contract until the add is approved.</div>' : '') +
+    (b.pending ? '<div style="font-size:12px;color:#666;margin-top:6px">' + corFmtMoney(b.pending) + ' more is pending against it.</div>' : '') +
+    (list ? '<div style="font-size:12px;color:#555;margin-top:6px;line-height:1.7">' + list + '</div>' : '') + '</div>';
+}
+function alwCorLink(c) { return '<a href="#" onclick="corViewForProject(' + Number(c.id) + ');return false">' + corEsc(ocoCorLabel(c)) + '</a>'; }
+
+// Under the Owner CO chip in the COR list.
+function alwChipHtml(c) {
+  if (!c.allowanceId) return '';
+  var a = alwOne(c.projectId, c.allowanceId), n = a ? a.name : 'allowance';
+  return '<div style="font-size:11px;color:#3A4A7A;margin-top:2px;max-width:200px;overflow:hidden;text-overflow:ellipsis" title="' + corEsc(alwSays(c, n)) + '">' + (corIsAgainst(c) ? 'Against ' : 'Changes ') + corEsc(n) + '</div>';
+}
+function alwSays(c, name) {
+  if (corIsAgainst(c)) return 'Billed against the ' + name + ' allowance' + (corContractAmt(c) ? ', apart from ' + corFmtMoney(corContractAmt(c)) + ' on a customer change order' : '. The contract doesn\u2019t change');
+  return (Number(c.totalAmount) || 0) < 0 ? 'Change order that takes from the ' + name + ' allowance' : 'Change order that adds to the ' + name + ' allowance';
+}
+
+// ── Add, edit, remove ─────────────────────────────────────────────────
+function alwEdit(id) {
+  if (!alwCanEdit()) { alert('You do not have permission to change allowances.'); return; }
+  var pid = _editProjectId, a = id ? alwOne(pid, id) : null, p = getProj(pid) || {};
+  if (id && !a) return;
+  showModal(
+    '<button class="xbtn" onclick="closeModal()">&#215;</button>' +
+    '<div class="mt">' + (a ? 'Edit allowance' : 'Add an allowance') + '</div>' +
+    '<div class="msb">Only list allowances that are already inside this job&rsquo;s contract amount, which is ' + corFmtMoney(p.contractAmount || 0) + '. If one isn&rsquo;t in it yet, correct the contract amount first.</div>' +
+    '<div class="fg"><div class="fgr full"><label>Name *</label><input id="alw-name" maxlength="120" placeholder="e.g. Winter conditions" value="' + corEsc(a ? a.name : '') + '"></div>' +
+      '<div class="fgr"><label>Amount *</label><input id="alw-amt" inputmode="decimal" placeholder="0.00" value="' + (a ? corEsc(a.amount.toFixed(2)) : '') + '"></div>' +
+      '<div class="fgr full"><label>Note</label><input id="alw-note" maxlength="1000" placeholder="Optional" value="' + corEsc(a ? a.note : '') + '"></div></div>' +
+    '<div id="alw-err" style="color:#A32D2D;font-size:12px;margin:6px 0;min-height:14px"></div>' +
+    '<div class="mbtns">' + (a ? '<button class="btn" style="color:#A32D2D;margin-right:auto" onclick="alwRemove(' + Number(a.id) + ')">Remove</button>' : '') +
+      '<button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-p" id="alw-save" onclick="alwSave(' + (a ? Number(a.id) : '') + ')">' + (a ? 'Save' : 'Add allowance') + '</button></div>'
+  );
+}
+function alwErr(t) { var e = g('alw-err'); if (e) e.textContent = t; }
+async function alwSave(id) {
+  if (_alwBusy) return;
+  var pid = _editProjectId, a = id ? alwOne(pid, id) : null;
+  var name = (g('alw-name').value || '').trim(), amt = Number(String(g('alw-amt').value || '').replace(/[$,\s]/g, ''));
+  if (!name) { alwErr('Give the allowance a name.'); return; }
+  if (!(amt > 0)) { alwErr('Enter the amount, more than zero.'); return; }
+  var p = getProj(pid) || {}, others = alwRows(pid).reduce(function(s, x){ return s + (String(x.id) === String(id || '') ? 0 : x.amount); }, 0);
+  if (corRound2(others + amt) > corRound2(Number(p.contractAmount) || 0) + 0.005) {
+    alwErr('The allowances would come to ' + corFmtMoney(others + amt) + ', more than the contract amount of ' + corFmtMoney(p.contractAmount || 0) + '. Check both amounts.'); return;
+  }
+  _alwBusy = true; g('alw-save').disabled = true; alwErr('');
+  try {
+    var row = { name: name, amount: corRound2(amt), note: (g('alw-note').value || '').trim() }, r;
+    if (a) r = await supabaseClient.from('kmi_allowances').update(row).eq('id', a.id).eq('version', a.version).select('id');
+    else r = await supabaseClient.from('kmi_allowances').insert(Object.assign({ project_id: Number(pid) }, row)).select('id');
+    if (r.error) throw r.error;
+    await alwLoad(pid, true);
+    if (!(r.data || []).length) {
+      var now = alwOne(pid, id);
+      if (now) { alwEdit(id); alwErr('Someone else changed this allowance since you opened it. This is what it says now.'); }
+      else { closeModal(); showToast('Someone else removed that allowance.', 'info'); }
+    } else {
+      alwNote('Allowance ' + name + (a ? ' changed to ' : ' added: ') + corFmtMoney(amt), pid);
+      closeModal(); showToast(a ? 'Allowance saved.' : 'Allowance added.', 'success');
+    }
+    renderProjectCorList();
+  } catch (e) {
+    alwErr(String(e.code) === '23505' ? 'This job already has an allowance with that name.' : 'Not saved: ' + (e.message || e));
+  } finally { _alwBusy = false; var b = g('alw-save'); if (b) b.disabled = false; }
+}
+async function alwRemove(id) {
+  var pid = _editProjectId, a = alwOne(pid, id); if (!a || _alwBusy) return;
+  if (!confirm('Remove the ' + a.name + ' allowance from this job?')) return;
+  _alwBusy = true;
+  try {
+    var r = await supabaseClient.from('kmi_allowances').delete().eq('id', a.id).eq('version', a.version).select('id');
+    if (r.error) throw r.error;
+    await alwLoad(pid, true);
+    if (!(r.data || []).length && alwOne(pid, id)) { alwEdit(id); alwErr('Someone else changed this allowance since you opened it. This is what it says now.'); }
+    else { alwNote('Allowance ' + a.name + ' removed', pid); closeModal(); showToast('Allowance removed.', 'info'); }
+    renderProjectCorList();
+  } catch (e) {
+    var on = (db.cors || []).filter(function(c){ return String(c.allowanceId || '') === String(id); }).map(ocoCorLabel).join(', ');
+    alwErr(String(e.code) === '23503' ? 'It can\u2019t be removed while a COR uses it' + (on ? ' (' + on + ')' : '') + '. Open the COR and change its allowance to none first.' : 'Not removed: ' + (e.message || e));
+  } finally { _alwBusy = false; }
+}
+function alwNote(text, pid) {
+  var p = getProj(pid) || {};
+  db.activity = db.activity || [];
+  db.activity.unshift({ text: (p.number ? p.number + ': ' : '') + text, type: 'pending', time: 'Just now' });
+  saveDB();
+}
+
+// ── Which way a COR goes (the approval, and later from the COR itself) ──
+function alwChoiceHtml() {
+  var c = (db.cors || []).filter(function(x){ return String(x.id) === String(_alwPick.corId); })[0];
+  var rows = alwRows(c.projectId), t = Number(c.totalAmount) || 0, k = _alwPick;
+  var a = alwOne(c.projectId, k.id), opt = 'display:flex;gap:9px;align-items:flex-start;padding:9px 10px;border-radius:8px;cursor:pointer;margin-bottom:6px;';
+  var radio = function(use, title, sub) {
+    var on = (k.use === 'against') === (use === 'against');
+    return '<label style="' + opt + 'border:1px solid ' + (on ? 'var(--kmi)' : '#ddd') + ';background:' + (on ? '#F5F7FC' : '#fff') + '">' +
+      '<input type="radio" name="alw-use" value="' + use + '"' + (on ? ' checked' : '') + ' onchange="alwPickSet(\'' + use + '\')" style="width:auto;margin:3px 0 0">' +
+      '<span style="font-size:13px;text-transform:none;letter-spacing:0;color:#222;font-weight:400"><strong>' + title + '</strong><br><span style="font-size:12px;color:#666">' + sub + '</span></span></label>';
+  };
+  var sel = function(none) {
+    return '<select id="alw-pick" onchange="_alwPick.id=this.value||null;alwPickDraw()" style="width:100%;max-width:100%">' + (none ? '<option value="">' + none + '</option>' : '') +
+      rows.map(function(x){ var b = alwBal(x, c.id); return '<option value="' + x.id + '"' + (String(x.id) === String(k.id || '') ? ' selected' : '') + '>' + corEsc(x.name) + ', ' + (b.over > 0 ? corFmtMoney(b.over) + ' over' : corFmtMoney(b.left) + ' left') + '</option>'; }).join('') + '</select>';
+  };
+  var h = radio('change', 'Change order', t < 0 ? 'The contract goes down by ' + corFmtMoney(-t) + '.' : 'The contract goes up by ' + corFmtMoney(t) + '.') +
+          radio('against', 'Against an allowance', 'It&rsquo;s billed from money already in the contract, so the contract stays the same. No CO number needed.');
+  var say = '';
+  if (k.use === 'against') {
+    h += '<label style="margin-top:6px">Which allowance</label>' + sel('');
+    if (a) {
+      var b = alwBal(a, c.id), d = corRound2(t - (Number(c.approvedAmount) || 0)), net = corRound2(b.left - b.over), after = corRound2(net - d);
+      if (d >= 0) {
+        var fits = Math.min(d, Math.max(net, 0)), over = corRound2(d - fits);
+        say = over > 0
+          ? (fits > 0 ? corFmtMoney(fits) + ' uses up ' + corEsc(a.name) + '. The other <strong>' + corFmtMoney(over) + ' waits as an add</strong>, for you to close out when you&rsquo;re ready.'
+                      : corEsc(a.name) + ' is already used up, so the whole <strong>' + corFmtMoney(over) + ' waits as an add</strong>.')
+          : (after > 0 ? 'Leaves ' + corFmtMoney(after) + ' in ' + corEsc(a.name) + '.' : 'Uses up ' + corEsc(a.name) + ' exactly.');
+      } else say = 'Gives ' + corFmtMoney(-d) + ' back to ' + corEsc(a.name) + (after >= 0 ? ', leaving ' + corFmtMoney(after) + '.' : ', which is still ' + corFmtMoney(-after) + ' over.');
+      say = '<div id="alw-say" style="font-size:12.5px;color:' + (/waits as an add/.test(say) ? '#7A2E2E' : '#27500A') + ';margin-top:6px">' + say + '</div>';
+    }
+  } else {
+    h += '<label style="margin-top:6px">' + (t < 0 ? 'Does it take money out of an allowance?' : 'Does it add money to an allowance?') + '</label>' + sel('No');
+    if (a) { var b2 = alwBal(a, c.id), n2 = corRound2(b2.left - b2.over + t);
+      say = '<div id="alw-say" style="font-size:12.5px;color:#555;margin-top:6px">' + corEsc(a.name) + ' goes ' + (t < 0 ? 'down' : 'up') + ' by ' + corFmtMoney(Math.abs(t)) + ', to ' + (n2 >= 0 ? corFmtMoney(n2) + ' left.' : corFmtMoney(-n2) + ' over.') + '</div>'; }
+  }
+  return h + say;
+}
+function alwPickSet(use) {
+  _alwPick.use = use;
+  var c = (db.cors || []).filter(function(x){ return String(x.id) === String(_alwPick.corId); })[0], rows = alwRows(c.projectId);
+  if (use === 'against') { if (!_alwPick.id && rows.length) _alwPick.id = rows[0].id; }
+  else _alwPick.id = (c.allowanceUse === 'change') ? c.allowanceId : null;
+  alwPickDraw();
+}
+function alwPickDraw() {
+  var el = g('alw-choice'); if (el) el.innerHTML = alwChoiceHtml();
+  ['cor-app-co', 'cor-app-coword'].forEach(function(id){ var e = g(id); if (e) e.style.display = _alwPick.use === 'against' ? 'none' : ''; });
+  var w = g('alw-warn'); if (w) w.innerHTML = alwWarnHtml();
+}
+// The choice as it would be saved: { id, use } with both empty for none.
+function alwPicked() {
+  var k = _alwPick || {};
+  return k.id ? { id: Number(k.id), use: k.use === 'against' ? 'against' : 'change' } : { id: null, use: null };
+}
+
+// Fill the approval window. The Approve button waits until this is known.
+async function alwApproveFill(c) {
+  _alwPick = null;
+  var host = g('cor-app-alw'), btn = g('cor-app-go');
+  if (!host || corIsBackCharge(c.corType)) { if (btn) btn.disabled = false; return; }
+  try {
+    await alwLoad(c.projectId, true);
+  } catch (e) {
+    if (g('cor-app-alw') === host) {
+      host.innerHTML = '<div style="font-size:12px;color:#8A5A00;margin-bottom:10px">Could not check this job&rsquo;s allowances. You can still approve it as a change order and change that on the COR later.</div>';
+      if (btn) btn.disabled = false;
+    }
+    return;
+  }
+  if (g('cor-app-alw') !== host) return;   // closed meanwhile
+  if (btn) btn.disabled = false;
+  if (!alwRows(c.projectId).length) {
+    host.innerHTML = (_alwCache[String(c.projectId)] || {}).off ? '' : '<div style="font-size:12px;color:#888;margin-bottom:10px">Billing this against an allowance? Cancel, and add the allowance on the job&rsquo;s Change Orders tab first.</div>';
+    return;
+  }
+  _alwPick = { corId: c.id, use: corIsAgainst(c) ? 'against' : 'change', id: c.allowanceId || null };
+  host.innerHTML = '<div id="alw-choice" style="margin-bottom:12px"></div>';
+  alwPickDraw();
+}
+
+// Save the two fields. True when saved or already so.
+async function alwSet(c, id, use) {
+  if (String(c.allowanceId || '') === String(id || '') && (c.allowanceUse || null) === (use || null)) return true;
+  var r;
+  try {
+    r = await supabaseClient.rpc('kmi_cor_set_allowance', { p_cor_id: Number(c.id), p_allowance_id: id || null, p_use: use || null,
+      p_was_allowance_id: c.allowanceId ? Number(c.allowanceId) : null, p_was_use: c.allowanceUse || null });
+  } catch (e) { r = { error: e }; }
+  if (r && r.error) {
+    var m = String(r.error.message || r.error);
+    if (/ALLOW_CHANGED/.test(m)) await ocoRefreshCors([c.id]);
+    if (/ALLOW_(WRONG_JOB|CHANGED)/.test(m)) { try { await alwLoad(c.projectId, true); } catch (e2) {} }
+    throw new Error(/ALLOW_CHANGED/.test(m) ? 'Someone else changed this COR\u2019s allowance since your page loaded. Look at it again and pick once more.'
+      : /ALLOW_WRONG_JOB/.test(m) ? 'That allowance isn\u2019t on this job any more.'
+      : m.replace(/^ALLOW_[A-Z_]+: /, ''));
+  }
+  c.allowanceId = id || null; c.allowanceUse = use || null;   // server-owned, so this is never pushed
+  await ocoRefreshCors([c.id]);
+  return true;
+}
+
+// The line under Owner CO # on the COR form, with a way to change it.
+function alwFormInfo(c) {
+  var el = g('ncor-alw-info'); if (!el) return;
+  el.innerHTML = '';
+  if (!c || !c.id || !c.projectId) return;
+  alwLoad(c.projectId).then(function(rows){
+    if (String(_editCorId) !== String(c.id) || (!rows.length && !c.allowanceId)) return;
+    var a = alwOne(c.projectId, c.allowanceId), st = c.status || 'Draft';
+    var may = alwCanEdit() && (['Draft', 'Pending', 'Approved'].indexOf(st) >= 0 || c.allowanceId) && !(corIsBackCharge(c.corType) && !c.allowanceId);
+    el.innerHTML = '<strong>Allowance:</strong> ' + (c.allowanceId ? corEsc(alwSays(c, a ? a.name : '')) + '.' : 'none.') +
+      (may ? ' <a href="#" onclick="alwPickOpen(' + Number(c.id) + ');return false">Change</a>' : '');
+  }).catch(function(){});
+}
+async function alwPickOpen(id) {
+  var c = (db.cors || []).filter(function(x){ return String(x.id) === String(id); })[0]; if (!c) return;
+  if (!alwCanEdit()) { alert('You do not have permission to change this.'); return; }
+  try { await alwLoad(c.projectId, true); } catch (e) { alert('Could not read this job\u2019s allowances: ' + (e.message || e)); return; }
+  _alwPick = { corId: c.id, use: corIsAgainst(c) ? 'against' : 'change', id: c.allowanceId || null };
+  var dead = ['Voided', 'Rejected'].indexOf(c.status) >= 0;
+  showModal('<button class="xbtn" onclick="closeModal()">&#215;</button><div class="mt">' + corEsc(ocoCorLabel(c)) + ': change order or allowance</div>' +
+    '<div class="msb">' + corEsc(c.description || '') + '<br>' + corFmtMoney(c.totalAmount || 0) + ' &middot; ' + corEsc(c.status || 'Draft') + '</div>' +
+    (dead ? '<div style="font-size:13px;margin-bottom:10px">This COR is ' + corEsc(c.status.toLowerCase()) + ', so it uses nothing. You can take the allowance off it.</div>' : '<div id="alw-choice"></div><div id="alw-warn"></div>') +
+    '<div id="alw-err" style="color:#A32D2D;font-size:12px;margin:6px 0;min-height:14px"></div>' +
+    '<div class="mbtns"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-p" id="alw-save" onclick="alwPickSave(' + (dead ? 1 : 0) + ')">' + (dead ? 'Take it off' : 'Save') + '</button></div>');
+  if (!dead) alwPickDraw();
+}
+// An approved COR moves the contract when it switches sides: say so first.
+function alwWarnHtml() {
+  var c = (db.cors || []).filter(function(x){ return String(x.id) === String(_alwPick.corId); })[0], n = alwPicked();
+  if (!c || c.status !== 'Approved') return '';
+  var now = corContractAmt(c), then = corContractAmt(Object.assign({}, c, { allowanceUse: n.use })), d = corRound2(then - now);
+  if (!d) return '';
+  return '<div style="background:#FFF8E1;border:0.5px solid #C8A84B;border-radius:6px;padding:9px 11px;font-size:12px;color:#7A5C00;margin-top:10px">This COR is already approved. Saving takes the contract ' + (d < 0 ? 'down' : 'up') + ' by ' + corFmtMoney(Math.abs(d)) + ' on every page.</div>';
+}
+async function alwPickSave(clear) {
+  if (_alwBusy) return;
+  var c = (db.cors || []).filter(function(x){ return String(x.id) === String(_alwPick.corId); })[0], n = clear ? { id: null, use: null } : alwPicked();
+  if (!clear && _alwPick.use === 'against' && !n.id) { alwErr('Pick an allowance.'); return; }
+  _alwBusy = true; g('alw-save').disabled = true;
+  try {
+    await alwSet(c, n.id, n.use);
+    var a = alwOne(c.projectId, n.id);
+    alwNote(ocoCorLabel(c) + (n.id ? (n.use === 'against' ? ' billed against ' : ' tied to ') + 'the ' + (a ? a.name : '') + ' allowance' : ' taken off its allowance'), c.projectId);
+    closeModal(); showToast('Saved.', 'success'); _corRefreshForm(c.id);
+  } catch (e) { alwPickDraw(); alwErr(e.message || String(e)); }
+  finally { _alwBusy = false; var b = g('alw-save'); if (b) b.disabled = false; }
+}
+
+// ── Close out: draft the credit, or the add ───────────────────────────
+async function alwClose(id) {
+  var pid = _editProjectId, a;
+  if (!alwCanEdit() || !hasFull('create-cor')) { alert('You do not have permission to draft this COR.'); return; }
+  try { await alwLoad(pid, true); await ocoRefreshCors(alwBal(alwOne(pid, id) || { id: id, amount: 0 }).cors.map(function(c){ return c.id; })); } catch (e) { alert('Could not read the allowance: ' + (e.message || e)); return; }
+  a = alwOne(pid, id); if (!a) { renderProjectCorList(); return; }
+  var b = alwBal(a), amt = b.over > 0 ? b.over : -b.left;
+  if (b.closing || !amt) { renderProjectCorList(); return; }
+  showModal('<button class="xbtn" onclick="closeModal()">&#215;</button><div class="mt">' + (amt > 0 ? 'Draft the add for ' : 'Close out ') + corEsc(a.name) + '</div>' +
+    '<div class="msb">' + (amt > 0
+      ? corFmtMoney(amt) + ' was billed past this allowance. This drafts a COR for that amount. The contract goes up when the COR is approved.'
+      : corFmtMoney(-amt) + ' wasn&rsquo;t used. This drafts a credit COR for that amount. The contract goes down when the COR is approved.') + '</div>' +
+    (b.pending ? '<div style="background:#FFF8E1;border:0.5px solid #C8A84B;border-radius:6px;padding:9px 11px;font-size:12px;color:#7A5C00;margin-bottom:10px">' + corFmtMoney(b.pending) + ' is still pending against it. Once that&rsquo;s approved, this amount won&rsquo;t be right any more.</div>' : '') +
+    '<div style="font-size:13px;line-height:1.9"><div>Original <strong>' + corFmtMoney(a.amount) + '</strong></div>' + (b.moved ? '<div>Change orders <strong>' + alwSigned(b.moved) + '</strong></div>' : '') +
+      '<div>Used <strong>' + corFmtMoney(b.used) + '</strong></div><div>' + (amt > 0 ? 'Add' : 'Credit') + ' <strong>' + corFmtMoney(amt) + '</strong></div></div>' +
+    '<div id="alw-err" style="color:#A32D2D;font-size:12px;margin:6px 0;min-height:14px"></div>' +
+    '<div class="mbtns"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-p" id="alw-save" onclick="alwCloseGo(' + Number(a.id) + ',' + amt + ')">Draft the COR</button></div>');
+}
+async function alwCloseGo(id, amt) {
+  if (_alwBusy) return;
+  var pid = _editProjectId, a = alwOne(pid, id), p = getProj(pid); if (!a || !p) return;
+  _alwBusy = true; g('alw-save').disabled = true;
+  var nc = null;
+  try {
+    nc = ocoMakeCor(p, { amount: amt, description: amt > 0 ? a.name + ' allowance: work past the allowance amount' : 'Credit for the unused part of the ' + a.name + ' allowance' }, { no: '', date: '' }, 0);
+    nc.status = 'Draft'; nc.sentAt = null; nc.sentByUserId = null;
+    db.cors = db.cors || []; db.cors.unshift(nc); saveDB();
+    var r = await kmiVgUpsert('cors', toSBCor(nc));
+    if (r && r.error) { db.cors = db.cors.filter(function(x){ return x !== nc; }); nc = null; saveDB(); throw new Error(r.error.message); }
+    try { await corSyncDistribution(nc, p); } catch (e) { console.warn('distribution sync', e); }
+    await alwSet(nc, a.id, 'change');
+    alwNote(ocoCorLabel(nc) + ' drafted for the ' + a.name + ' allowance', pid);
+    closeModal(); showToast(ocoCorLabel(nc) + ' drafted. Check it and send it as usual.', 'success');
+    corViewForProject(nc.id);
+  } catch (e) {
+    alwErr(nc ? ocoCorLabel(nc) + ' was drafted, but it isn\u2019t tied to the allowance: ' + (e.message || e) + ' Open it and use Change beside Allowance.' : 'Not drafted: ' + (e.message || e));
+    renderProjectCorList();
+    if (nc) { _alwBusy = false; return; }   // leave the button off, so a second press can't make a second COR
+    var b = g('alw-save'); if (b) b.disabled = false;
+  }
+  _alwBusy = false;
+}
+
+// ── Owner CO import: a line that changes an allowance ─────────────────
+function alwImpLineHtml(l) {
+  var rows = alwRows(_ocoImp.pid);
+  if (!rows.length || !(l.amount < 0 || /allowance/i.test(l.description || ''))) return '';
+  return '<div style="border-top:1px solid #eceef3;padding-top:10px;margin-top:10px;font-size:12.5px"><label>' + (l.amount < 0 ? 'Does this line take money out of an allowance?' : 'Does this line add money to an allowance?') + '</label>' +
+    '<select onchange="_ocoImp.lines[_ocoImp.idx].allowanceId=this.value||null" style="max-width:100%"><option value="">No</option>' +
+    rows.map(function(a){ return '<option value="' + a.id + '"' + (String(a.id) === String(l.allowanceId || '') ? ' selected' : '') + '>' + corEsc(a.name) + '</option>'; }).join('') + '</select>' +
+    '<div style="font-size:11.5px;color:#888;margin-top:4px">The balance follows the COR on this line, so confirm a roll-up or create one.</div></div>';
+}
+function alwImpReviewHtml(l) {
+  var a = l.allowanceId && l.action && l.action !== 'unmatched' ? alwOne(_ocoImp.pid, l.allowanceId) : null;
+  return a ? '<div style="color:#3A4A7A">' + (l.amount < 0 ? 'Takes from ' : 'Adds to ') + corEsc(a.name) + '</div>' : '';
+}
+// After the CO is saved. The contract is already right either way; this only
+// moves the allowance's balance.
+async function alwImpApply(lines) {
+  var bad = [];
+  for (var i = 0; i < lines.length; i++) {
+    var l = lines[i], ids = !l.allowanceId ? [] : l.action === 'create' ? [l.createdCorId] : l.action === 'match' ? l.allocs.map(function(x){ return x.corId; }) : [];
+    for (var j = 0; j < ids.length; j++) {
+      var c = (db.cors || []).filter(function(x){ return String(x.id) === String(ids[j]); })[0];
+      if (!c || corIsAgainst(c)) continue;
+      try { await alwSet(c, Number(l.allowanceId), 'change'); } catch (e) { bad.push(ocoCorLabel(c) + ': ' + (e.message || e)); }
+    }
+  }
+  if (bad.length) alert('The CO is saved, but the allowance could not be set on:\n\n' + bad.join('\n') + '\n\nOpen the COR and use Change beside Allowance.');
+}
+
+// ── The change order log ──────────────────────────────────────────────
+function alwLogSuffix(c, rows) {
+  if (!c.allowanceId) return '';
+  var a = rows.filter(function(x){ return String(x.id) === String(c.allowanceId); })[0]; if (!a) return '';
+  return '  (' + (corIsAgainst(c) ? 'Against allowance: ' : (Number(c.totalAmount) || 0) < 0 ? 'From allowance: ' : 'To allowance: ') + a.name + ')';
+}
+// x: { doc, y, sf, ln, page, rows, LM, RM, BOTTOM, TAN, BLUE }. Returns the new y.
+function alwLogTable(x) {
+  var d = x.doc, y = x.y + 18, R = [x.RM - 300, x.RM - 200, x.RM - 100, x.RM - 10], rowH = 17, pend = 0;
+  var head = function() {
+    d.setFillColor(x.TAN[0], x.TAN[1], x.TAN[2]); d.rect(x.LM, y, x.RM - x.LM, 20, 'F');
+    x.sf('bold', 10, x.BLUE); d.text('Allowances (included in the contract amount)', x.LM + 10, y + 14); y += 34;
+    x.sf('bold', 9, [90, 90, 90]); d.text('Allowance', x.LM + 10, y);
+    ['Original', 'Change orders', 'Used', 'Left'].forEach(function(t, i){ d.text(t, R[i], y, { align: 'right' }); });
+    x.ln(x.LM, y + 4, x.RM, y + 4, 0.6, [180, 180, 180]); y += 16;
+  };
+  if (y + 50 + rowH > x.BOTTOM) { x.page(); y = 130; }
+  head();
+  x.rows.forEach(function(a){
+    var b = alwBal(a), name;
+    x.sf('normal', 9, [40, 40, 40]);
+    name = d.splitTextToSize(a.name, R[0] - 60 - x.LM - 10);
+    if (y + rowH + (name.length - 1) * 11 > x.BOTTOM) { x.page(); y = 130; head(); x.sf('normal', 9, [40, 40, 40]); }
+    d.text(name, x.LM + 10, y);
+    [corFmtMoney(a.amount), b.moved ? alwSigned(b.moved) : '\u2014', corFmtMoney(b.used)].forEach(function(t, i){ d.text(t, R[i], y, { align: 'right' }); });
+    x.sf('bold', 9, b.over > 0 ? [192, 28, 28] : [0, 0, 0]);
+    d.text(b.over > 0 ? corFmtMoney(b.over) + ' over' : corFmtMoney(b.left), R[3], y, { align: 'right' });
+    y += rowH + (name.length - 1) * 11; pend += b.pending;
+    x.ln(x.LM, y - 11, x.RM, y - 11, 0.4, [210, 210, 210]);
+  });
+  if (pend) { if (y > x.BOTTOM) { x.page(); y = 130; } x.sf('normal', 9, [80, 80, 80]); d.text(corFmtMoney(pend) + ' more is pending against allowances.', x.LM + 10, y + 2); y += 14; }
+  return y;
+}
+
+// ── Job Cost: what the allowances did to the lines ────────────────────
+var _jcAlw = null;   // { move: [...], bal: [...] }, or null
+async function jcAlwLoad(jobNo, pid) {
+  _jcAlw = null;
+  try {
+    var r = await Promise.all([
+      supabaseClient.from('kmi_allowance_budget_move').select('*').eq('job_no', jobNo),
+      supabaseClient.from('kmi_allowance_balance').select('*').eq('project_id', pid)
+    ]);
+    if (r[0].error) throw r[0].error;
+    if (r[1].error) throw r[1].error;
+    return { move: r[0].data || [], bal: r[1].data || [] };
+  } catch (e) { console.warn('[alw] job cost', e && e.message ? e.message : e); return null; }   // a note only: the report stands without it
+}
+function jcAlwHtml() {
+  if (!_jcAlw) return '';
+  var sum = function(l, k){ return corRound2(l.reduce(function(s, x){ return s + (Number(x[k]) || 0); }, 0)); };
+  var now = sum(_jcAlw.move, 'co_amount'), pend = _jcInclPending ? sum(_jcAlw.move, 'pending_amount') : 0, over = sum(_jcAlw.bal, 'over_amount');
+  var due = corRound2(_jcAlw.bal.reduce(function(s, a){ return s + Number(a.amount) - Number(a.left_amount); }, 0));
+  if (!now && !pend && !over && !due) return '';
+  var where = _jcAlw.move.map(function(m){ return m.line_key + (m.cost_code ? ', code ' + m.cost_code : ''); }).filter(function(x, i, l){ return l.indexOf(x) === i; }).join(' and ');
+  var t = 'A COR billed against an allowance puts its cost on the lines where the work is charged, and what was billed comes off the allowance&rsquo;s own line.';
+  if (now < 0) t += ' That line (' + corEsc(where) + ') is down ' + corFmtMoney(-now) + ' so far.';
+  else if (now > 0) t += ' That line (' + corEsc(where) + ') is up ' + corFmtMoney(now) + ', from money added to the allowance.';
+  if (pend < 0) t += ' Another ' + corFmtMoney(-pend) + ' comes off it with the pending CORs.';
+  if (corRound2(due + now) >= 1) t += ' <strong>' + corFmtMoney(due + now) + ' more was billed than Foundation&rsquo;s budget has set aside for allowances (cost class 45)</strong>, so that line stops at zero.';
+  if (over > 0) t += ' <strong>' + corFmtMoney(over) + ' went past an allowance.</strong> Its cost is in the budget, but the money isn&rsquo;t in the contract yet, so profit reads lower until the add is approved.';
+  return '<div id="jc-alw" style="background:#F5F7FC;border:0.5px solid #CBD3E6;border-radius:6px;padding:10px 12px;font-size:12px;color:#333;margin-top:12px;line-height:1.6"><strong>Allowances.</strong> ' + t + '</div>';
+}
+
 // ── Import wizard ─────────────────────────────────────────────────────
 function ocoImpStart() {
   if (!ocoCanEdit()) { alert('You do not have permission to import owner change orders.'); return; }
   _ocoImp = { pid: _editProjectId, step: 'upload', busy: false, err: '', file: null,
               hdr: { no: '', date: '', issuedBy: '', total: '', desc: '', gcProject: '' }, lines: [], idx: 0 };
+  alwLoad(_editProjectId).catch(function(e){ console.warn('[alw]', e); });   // ALLOW1
   ocoRenderImport();
 }
 
@@ -28129,6 +28666,7 @@ function ocoImpLinesHtml() {
         '<button class="btn btn-sm" onclick="ocoImpAddAlloc()">+ Add a COR</button>' +
         (l.allocs.length > 1 ? '<button class="btn btn-sm" onclick="ocoImpSplit()">Split by requested amount</button>' : '') + '</div>' +
       (l.allocs.length ? '<div style="font-size:12px">' + ocoGapText(l.amount, assigned) + '</div>' : '') +   // OCO2b
+      alwImpLineHtml(l) +   // ALLOW1
       '<div style="display:flex;gap:8px;flex-wrap:wrap;border-top:1px solid #eceef3;padding-top:12px;margin-top:12px">' +
         '<button class="btn" onclick="ocoImpBack()">Back</button><span style="flex:1"></span>' +
         '<button class="btn" onclick="ocoImpDecide(\'unmatched\')">Leave unmatched</button>' +
@@ -28204,7 +28742,7 @@ function ocoImpReviewHtml() {
       : l.action === 'create' ? 'New Fixed Fee COR (Pending \u2192 Approved)' : '<span style="color:#8E2424">Unmatched line</span>';
     return '<tr style="border-top:1px solid #eee"><td style="padding:7px 8px;font-weight:700;color:var(--kmi)">' + corEsc(l.gcRef || ('Line ' + (i + 1))) + '</td>' +
       '<td style="padding:7px 8px">' + corEsc(l.description) + '</td><td style="padding:7px 8px;text-align:right">' + corFmtMoney(l.amount) + '</td>' +
-      '<td style="padding:7px 8px;font-size:12px">' + out + '</td>' +
+      '<td style="padding:7px 8px;font-size:12px">' + out + alwImpReviewHtml(l) + '</td>' +
       '<td style="padding:5px 8px"><button class="btn btn-sm" onclick="_ocoImp.step=\'lines\';_ocoImp.idx=' + i + ';ocoRenderImport()">Edit</button></td></tr>';
   }).join('');
   var corIds = Object.keys(appr);
@@ -28335,6 +28873,7 @@ async function ocoImpSave() {
     // 4. Pull the CORs the server just changed (the CO is saved; a slow refresh must not block)
     try { await ocoWithTimeout(ocoRefreshCors(corIds), 30000, 'COR refresh'); } catch (rx) { console.warn('[oco] refresh', rx); }
     var coNo = payload.co_number, newId = r.data;
+    try { await alwImpApply(st.lines); } catch (ax) { console.warn('[alw] import', ax); }   // ALLOW1
     _ocoImp = null;
     if (newId) _ocoExpanded[String(newId)] = true;
     ocoInvalidate(st.pid);
@@ -29037,7 +29576,7 @@ function showCorLogModal() {
   showModal(
     '<button class="xbtn" onclick="closeModal()">&#215;</button>' +
     '<div class="mt">Download Change Order Log</div>' +
-    '<div class="msb">Pick which statuses to include. The contract summary at the bottom of the log counts only the statuses you include here &mdash; approved CORs roll into the current contract amount, pending CORs into the pending contract amount. (Rejected and Voided CORs never affect the totals.)</div>' +
+    '<div class="msb">Pick which statuses to include. The contract summary at the bottom of the log counts only the statuses you include here &mdash; approved CORs roll into the current contract amount, pending CORs into the pending contract amount. CORs billed against an allowance are listed but not added, because the allowance is already in the contract. (Rejected and Voided CORs never affect the totals.)</div>' +
     '<div class="fg"><div class="fgr full"><label>Statuses to include</label>' +
       '<div style="border:0.5px solid #ddd;border-radius:8px;padding:6px 12px">' + boxes + '</div>' +
     '</div></div>' +
@@ -29049,7 +29588,7 @@ function showCorLogModal() {
 }
 
 // Read the ticked statuses, then build + save the PDF.
-function generateCorLogPDF() {
+async function generateCorLogPDF() {
   if (!_editProjectId) { closeModal(); return; }
   var p = getProj(_editProjectId);
   if (!p) { closeModal(); alert('Project not found.'); return; }
@@ -29061,13 +29600,17 @@ function generateCorLogPDF() {
   if (!statuses.length) { alert('Pick at least one status to include.'); return; }
 
   closeModal();
+  try { await alwLoad(p.id, true); }   // ALLOW1: a log without its allowances would read wrong
+  catch (e) { alert('The log was not made, because this job\u2019s allowances could not be read: ' + (e.message || e)); return; }
   buildCorLogPDF(p, statuses);
   if (cf2May('log')) cf2Request('log', p.id, true);   // CFILE2: a download files the standard log too
 }
 
 // Build the Change Order Log PDF. `statuses` is the array of status strings
 // to display; the contract summary is computed from the displayed rows only.
-function buildCorLogPDF(p, statuses, returnDoc) {   // CFILE2: returnDoc hands the PDF back instead of saving it
+function buildCorLogPDF(p, statuses, returnDoc, allowances) {
+  allowances = allowances || alwRows(p.id);   // ALLOW1
+    // CFILE2: returnDoc hands the PDF back instead of saving it
   if (!window.jspdf || !window.jspdf.jsPDF) { alert('PDF library still loading. Try again in a moment.'); return; }
   var jsPDF = window.jspdf.jsPDF;
   var doc = new jsPDF({ unit:'pt', format:'letter' });
@@ -29187,9 +29730,11 @@ function buildCorLogPDF(p, statuses, returnDoc) {   // CFILE2: returnDoc hands t
       var st = c.status || 'Draft';
       var desc = String(c.description || '');
       if (c.customerCoNumber) desc += '  (Cust CO# ' + c.customerCoNumber + ')';
+      var alwSfx = alwLogSuffix(c, allowances);   // ALLOW1
       sf('normal', 9, [40,40,40]);
       var descLines = doc.splitTextToSize(desc || '\u2014', C_DESC_W);
       if (descLines.length > 3) { descLines = descLines.slice(0, 3); descLines[2] = descLines[2] + '\u2026'; }
+      if (alwSfx) descLines = descLines.concat(doc.splitTextToSize(alwSfx.trim(), C_DESC_W).slice(0, 2));   // ALLOW1
 
       var nLines = descLines.length;
       var rowH = nLines * LINE_H + ROW_PAD;
@@ -29226,7 +29771,7 @@ function buildCorLogPDF(p, statuses, returnDoc) {   // CFILE2: returnDoc hands t
   // ── Contract summary (counts ONLY displayed rows) ───────────────────
   var approvedSum = 0, pendingSum = 0;
   rows.forEach(function(c){
-    var amt = Number(c.totalAmount) || 0;
+    var amt = corContractAmt(c);   // ALLOW1: money already in the contract isn't added again
     if ((c.status || 'Draft') === 'Approved') approvedSum += amt;
     else if ((c.status || 'Draft') === 'Pending') pendingSum += amt;
   });
@@ -29271,6 +29816,7 @@ function buildCorLogPDF(p, statuses, returnDoc) {   // CFILE2: returnDoc hands t
   ln(BOX_X, ry, BOX_X + BOX_W, ry, 0.5, [180,180,180]);
   sumRow('Pending Contract Amount', pendingContract, true, [150, 120, 40]); // bronze/gold accent
 
+  if (allowances.length && statusSet.Approved) alwLogTable({ doc: doc, y: y + boxH, sf: sf, ln: ln, rows: allowances, LM: LM, RM: RM, BOTTOM: FOOTER_TOP, TAN: TAN, BLUE: BLUE, page: function(){ doc.addPage(); letterhead(); } });   // ALLOW1
   if (returnDoc) return doc;   // CFILE2
   var fname = (p.number || 'project') + '_ChangeOrderLog.pdf';
   doc.save(fname);
@@ -32688,8 +33234,9 @@ function markCorApproved() {
   showModal(
     '<button class="xbtn" onclick="closeModal()">&#215;</button>' +
     '<div class="mt" style="color:#3B6D11">Mark COR as Approved</div>' +
-    '<div class="msb">The customer has approved this Change Order Request. Pick the owner CO it is on (or type a new CO number) and its date, if you have them. You can also link it later by importing the owner&rsquo;s CO on the CO&rsquo;s tab.</div>' +
-    '<div class="fg">' +
+    '<div class="msb">The customer has approved this Change Order Request.<span id="cor-app-coword"> Pick the owner CO it is on (or type a new CO number) and its date, if you have them. You can also link it later by importing the owner&rsquo;s CO on the CO&rsquo;s tab.</span></div>' +
+    '<div id="cor-app-alw">' + (corIsBackCharge(c.corType) ? '' : '<div style="font-size:12px;color:#888;margin-bottom:10px">Checking this job&rsquo;s allowances&hellip;</div>') + '</div>' +   // ALLOW1
+    '<div class="fg" id="cor-app-co">' +
       '<div class="fgr"><label>Owner CO # <span style="color:#aaa;font-weight:400;text-transform:none;letter-spacing:0;font-size:10px">(optional)</span></label>' +
         '<input type="text" id="cor-app-cno" list="cor-app-dl" autocomplete="off" value="' + corEsc(c.customerCoNumber || '') + '" placeholder="Pick or type the owner CO #" oninput="ocoCoNumInput(this,\'cor-app-cdate\',' + Number(c.projectId) + ')"><datalist id="cor-app-dl"></datalist>' +
       '</div>' +
@@ -32697,12 +33244,14 @@ function markCorApproved() {
         '<input type="date" id="cor-app-cdate" value="' + corEsc(c.customerCoDate || '') + '">' +
       '</div>' +
     '</div>' +
+    '<div id="alw-err" style="color:#A32D2D;font-size:12px;margin:6px 0;min-height:14px"></div>' +
     '<div class="mbtns">' +
       '<button class="btn" onclick="closeModal()">Cancel</button>' +
-      '<button class="btn btn-p" onclick="confirmCorApproved()" style="background:#3B6D11;border-color:#3B6D11">&#10003; Mark Approved</button>' +
+      '<button class="btn btn-p" id="cor-app-go" disabled onclick="confirmCorApproved()" style="background:#3B6D11;border-color:#3B6D11">&#10003; Mark Approved</button>' +
     '</div>'
   );
   ocoFillDatalist(c.projectId, 'cor-app-dl');   // OCO2
+  alwApproveFill(c);   // ALLOW1
 }
 
 async function confirmCorApproved() {
@@ -32710,6 +33259,16 @@ async function confirmCorApproved() {
   if (!c) { closeModal(); return; }
   var customerCo = (g('cor-app-cno').value || '').trim();
   var customerCoDt = g('cor-app-cdate') ? (g('cor-app-cdate').value || '').trim() : '';
+  // ALLOW1: the allowance goes on first. If that doesn't save, nothing is approved.
+  var pick = (_alwPick && String(_alwPick.corId) === String(c.id) && g('alw-choice')) ? alwPicked() : null;
+  if (pick) {
+    if (_alwPick.use === 'against' && !pick.id) { alwErr('Pick an allowance.'); return; }
+    var goBtn = g('cor-app-go'); if (goBtn) goBtn.disabled = true;
+    try { await alwSet(c, pick.id, pick.use); }
+    catch (e) { if (g('alw-choice')) { alwPickDraw(); alwErr('Not approved. ' + (e.message || e)); if (goBtn) goBtn.disabled = false; } return; }
+    if ((c.status || '') !== 'Pending') { closeModal(); alert('This COR is ' + (c.status || 'Draft') + ' now. Someone else may have changed it.'); _corAfterTransition(c); return; }
+    if (pick.use === 'against') customerCo = '';
+  }
   var nowIso = new Date().toISOString();
   c.status = 'Approved';
   c.decisionAt = nowIso;
@@ -32721,11 +33280,12 @@ async function confirmCorApproved() {
 
   var seqOnly = corExtractKmiSeq(c.corNumber) || c.corNumber || c.id;
   db.activity = db.activity || [];
-  db.activity.unshift({ text: 'COR ' + seqOnly + ' marked Approved', type: 'won', time: 'Just now' });
+  var alwA = corIsAgainst(c) ? alwOne(c.projectId, c.allowanceId) : null, alwO = alwA ? alwBal(alwA).over : 0;   // ALLOW1
+  db.activity.unshift({ text: 'COR ' + seqOnly + ' marked Approved' + (alwA ? ' against the ' + alwA.name + ' allowance' : ''), type: 'won', time: 'Just now' });
   saveDB();
 
   closeModal();
-  showToast('COR ' + seqOnly + ' marked Approved.', 'success');
+  showToast('COR ' + seqOnly + (alwA ? ' approved against ' + alwA.name + '.' + (alwO > 0 ? ' ' + corFmtMoney(alwO) + ' waits as an add.' : '') : ' marked Approved.'), 'success');
   _corAfterTransition(c);
 }
 
@@ -36416,6 +36976,7 @@ function corValidateForFoundationExport(cor, project) {
   if (!cor) errors.push('COR not loaded.');
   if (!project) errors.push('Project not loaded.');
   if (cor && !cor.id) errors.push('Save the COR before exporting to Foundation.');
+  if (corIsAgainst(cor)) warnings.push('This COR is billed against an allowance, so it isn\u2019t a change order in Foundation. The contract there already has the money.');   // ALLOW1
   if (project) {
     if (!project.number) errors.push('Project has no project number.');
     if (!project.coDefaultLaborCostCode) {
@@ -41896,11 +42457,16 @@ function renderProjectOverviewTab() {
   var pcors = (db.cors || []).filter(function(c){ return String(c.projectId) === String(p.id); });
   function corSum(st) {
     return pcors.filter(function(c){ return (c.status || 'Draft') === st; })
-      .reduce(function(a, c){ return a + (Number(c.totalAmount) || 0); }, 0);
+      .reduce(function(a, c){ return a + corContractAmt(c); }, 0);   // ALLOW1
   }
   function corCount(st) {
-    return pcors.filter(function(c){ return (c.status || 'Draft') === st; }).length;
+    return pcors.filter(function(c){ return (c.status || 'Draft') === st && (!corIsAgainst(c) || corContractAmt(c)); }).length;
   }
+  function corAlw(st) {   // ALLOW1: billed from money already in the contract
+    var l = pcors.filter(function(c){ return (c.status || 'Draft') === st && corIsAgainst(c); });
+    return { n: l.length, amt: l.reduce(function(a, c){ return a + (Number(c.totalAmount) || 0) - corContractAmt(c); }, 0) };
+  }
+  var alwA = corAlw('Approved'), alwP = corAlw('Pending');
   // Signed but not yet rolled into a COR. Same predicate the T&M list uses.
   // Reported as count and hours, not dollars: a ticket carries laborRows,
   // equipmentRows and materialRows, and is not priced until a COR applies
@@ -41932,6 +42498,8 @@ function renderProjectOverviewTab() {
       _ovKv('<span class="bdg bd-sent">Pending</span> ' + corCount('Pending'), fmtC(corSum('Pending'))) +
       _ovKv('<span class="bdg bd-draft">Draft</span> ' + corCount('Draft'), fmtC(corSum('Draft'))) +
       _ovKv('<span class="bdg bd-lost">Rejected</span> ' + corCount('Rejected'), fmtC(corSum('Rejected'))) +
+      (alwA.n ? _ovKv('Billed against allowances, ' + alwA.n, fmtC(alwA.amt)) : '') +   // ALLOW1
+      (alwP.n ? _ovKv('Pending against allowances, ' + alwP.n, fmtC(alwP.amt)) : '') +
     '</div>' +
     // Contract as it stands, and as it would stand if everything pending were
     // approved. Pending is a projection, not a commitment, so it is separated
@@ -58189,6 +58757,7 @@ var _WIP_FLAG = {
 function _wipFlagHtml(f, r){
   var s = String(f), lab, cls;
   if (s.indexOf('oco_unlinked:') === 0) { lab = 'Owner CO $' + _wipMoney(s.slice(13)) + ' not on a COR'; cls = 'risk'; }
+  else if (s.indexOf('allowance_over:') === 0) { lab = '$' + _wipMoney(s.slice(15)) + ' past an allowance, no add yet'; cls = 'risk'; }   // ALLOW1
   else if (s.indexOf('phase:') === 0) { lab = 'Phase \u00b7 split ' + _wipShortDate(s.slice(6)); cls = 'info'; }
   else if (s.indexOf('has_phase:') === 0) { lab = 'Phase split ' + _wipShortDate(s.slice(10)); cls = 'info'; }
   else if (s === 'labor_gap' && r && r.labor_pct !== null && r.labor_pct !== undefined) { lab = 'Labor ' + Math.round(_wipNum(r.labor_pct) * 100) + '%'; cls = 'info'; }
@@ -58201,7 +58770,7 @@ function _wipParentOf(r){ return _wipIsPhaseRow(r) ? String(r.job_no).replace(/-
 function _wipHasPhase(r){ return !!r && (r.flags || []).some(function(f){ return String(f).indexOf('has_phase:') === 0 || String(f).indexOf('phase:') === 0; }); }
 function _wipAttention(r){
   return (r.flags || []).some(function(f){
-    var s = String(f); if (s.indexOf('oco_unlinked:') === 0) return true;
+    var s = String(f); if (s.indexOf('oco_unlinked:') === 0 || s.indexOf('allowance_over:') === 0) return true;   // ALLOW1
     var d = _WIP_FLAG[s]; return d && d[1] !== 'info';
   });
 }
@@ -58444,7 +59013,7 @@ async function wipOpen(job, silent){
     var phase = (res[4].data || [])[0] || null, cors = [], sides = [];
     if (phase && _wipIsAcct() && proj) {
       var cr = await Promise.all([
-        supabaseClient.from('kmi_cors').select('id,cor_number,cor_date,cor_type,status,total_amount,approved_amount,description').eq('project_id', proj.id).order('cor_number'),
+        supabaseClient.from('kmi_cors').select('id,cor_number,cor_date,cor_type,status,total_amount,approved_amount,description,allowance_use').eq('project_id', proj.id).order('cor_number'),
         supabaseClient.from('kmi_wip_phase_cor_side').select('*').eq('phase_id', phase.id)
       ]);
       if (cr[0].error) throw cr[0].error; if (cr[1].error) throw cr[1].error;
@@ -58619,7 +59188,8 @@ function _wipPhaseHtml(r, P, locked){
     P.cors.forEach(function(c){
       if (c.status === 'Voided' || c.status === 'Rejected') return;
       var sd = _wipPhaseSide(c, ph, P.sides), amt = c.status === 'Approved' && c.approved_amount != null ? c.approved_amount : c.total_amount;
-      h += '<div class="wp-hist" style="display:flex;justify-content:space-between;gap:8px;align-items:center"><span>#' + _wipEsc(c.cor_number) + ' · ' + _wipEsc(c.status) +
+      if (c.allowance_use === 'against') amt = c.status === 'Approved' ? (c.approved_amount || 0) : 0;   // ALLOW1
+      h += '<div class="wp-hist" style="display:flex;justify-content:space-between;gap:8px;align-items:center"><span>#' + _wipEsc(c.cor_number) + ' · ' + _wipEsc(c.status) + (c.allowance_use === 'against' ? ' · against an allowance' : '') +
         (c.cor_date ? ' · ' + _wipShortDate(String(c.cor_date).slice(0, 10)) : '') + '<br><span style="color:#777">' + _wipEsc(String(c.description || '').slice(0, 60)) + '</span></span>' +
         '<span style="display:flex;gap:8px;align-items:center;white-space:nowrap"><strong>' + _wipMoney2(amt) + '</strong>' +
         '<span class="wp-f ' + (sd.side === 'phase' ? 'wp-f-warn' : 'wp-f-info') + '">' + (sd.side === 'phase' ? key : ph.job_no) + (sd.moved ? ' (moved)' : '') + '</span>' +
@@ -63086,11 +63656,13 @@ async function _jcLoad(jobNo, p) {
       supabaseClient.from('fnd_sync_runs').select('finished_at,status').eq('status','success')
         .order('finished_at', { ascending: false }).limit(1),
       supabaseClient.rpc('fnd_job_cost_by_code',  { p_job_no: jobNo, p_cutoff: cutoff, p_include_pending: _jcInclPending }),
-      supabaseClient.rpc('fnd_job_weekly_labor',  { p_job_no: jobNo, p_cutoff: cutoff })
+      supabaseClient.rpc('fnd_job_weekly_labor',  { p_job_no: jobNo, p_cutoff: cutoff }),
+      jcAlwLoad(jobNo, p.id)   // ALLOW1
     ]);
 
     if (res[0].error) throw res[0].error;
     if (res[1].error) throw res[1].error;
+    _jcAlw = res[6];
 
     _jcRows    = res[0].data || [];
     _jcSummary = res[1].data || [];
@@ -63267,7 +63839,7 @@ function _jcPaint() {
     '</tr>';
   });
 
-  h += '</tbody></table></div>' +
+  h += '</tbody></table></div>' + jcAlwHtml() +   // ALLOW1
     '<div style="font-size:11px;color:#888;margin-top:14px;line-height:1.6">' +
       '<span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ac);margin-right:5px"></span>' +
       'Percent complete overridden on this line. Lines without a dot follow the project\u2019s Tracking figure.<br>' +
@@ -72184,7 +72756,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2026-12-30-VGROWS1';   // VGROWS1: projects, submittals and proposals refuse an old copy and keep both people's changes, was 2026-12-30-SELECT2
+var KMI_BUILD = '2027-01-01-ALLOW1';   // ALLOW1: contract allowances, and CORs billed against them, was 2026-12-30-VGROWS1
 
 var _kmiSessionId = (function(){
   try {
@@ -73657,6 +74229,8 @@ function fromSBCor(r) {
     customerCoNumber: r.customer_co_number || null,
     customerCoDate:   r.customer_co_date   || null,
     ownerCoId:        r.owner_co_id || null,                                                    // OCO2
+    allowanceId:      r.allowance_id || null,      // ALLOW1: server-owned, set by kmi_cor_set_allowance
+    allowanceUse:     r.allowance_use || null,
     approvedAmount:   (r.approved_amount !== null && r.approved_amount !== undefined) ? Number(r.approved_amount) : null,
     gcRef:            r.gc_ref || '',
     fileTitle:        r.file_title || '',   // CFILE1
@@ -74706,7 +75280,7 @@ function DP_TABLES() {
   if (_DP_TABLES) return _DP_TABLES;
   _DP_TABLES = [
     { k:'tmTickets', t:'kmi_tm_tickets', from:fromSBTmTicket, page:'tm-tickets', refresh:function(){ filterTmTickets(); } },
-    { k:'cors',      t:'kmi_cors',       from:fromSBCor,      page:'cors',       refresh:function(){ filterCors(); } },
+    { k:'cors',      t:'kmi_cors',       from:fromSBCor,      page:'cors',       refresh:function(){ filterCors(); }, serverKeys:['allowanceId','allowanceUse'] },   // ALLOW1
     // OGUARD1: opportunities ride the row-diff/VG merge; invites and inbox
     // rows are written only by direct calls, so they merge as-is (direct).
     { k:'opportunities', t:'kmi_opportunities', from:fromSBOpp, page:['opportunities','opp-detail','bid-inbox'], refresh:function(){ _ogRefreshOppViews(); },
