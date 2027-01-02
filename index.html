@@ -61515,6 +61515,7 @@ async function renderRentalReview(){
   }
   if(!supabaseClient){ el.innerHTML = '<div class="card"><div style="color:#888;font-size:12px">Not connected.</div></div>'; return; }
   if(!_rrLoaded) el.innerHTML = '<div class="card"><div style="color:#888;font-size:12px">Loading\u2026</div></div>';
+  _scData = null; _scErr = '';   // SCAFF1: read it fresh each time the page opens
   try{
     var all = [], from = 0, page = 1000;
     for(;;){
@@ -61624,14 +61625,15 @@ function _rrRender(){
     return '<div class="card" style="margin:0;border-top:3px solid '+color+'"><div style="font-size:11px;color:#666;text-transform:uppercase;letter-spacing:.5px;margin-bottom:6px">'+label+'</div>'+
       '<div style="font-size:22px;font-weight:600;color:'+(color==='#1E2448'?'inherit':color)+'">'+val+'</div><div style="font-size:11px;color:#666;margin-top:2px">'+note+'</div></div>';
   }
-  var h = _rrPayrollBanner() + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:16px">'+
+  // SCAFF1: these totals are about invoices, so they stay off the Scaffold tab
+  var h = _rrPayrollBanner() + (_rrTab==='scaffold' ? '' : '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:16px">'+
     card('On rent', _rrMoney(tot), Object.keys(invs).length+' invoices \u00b7 '+Object.keys(jobs).length+' jobs', '#1E2448')+
     card('No payroll last week', _rrMoney(npAmt), Object.keys(npJobs).length+' jobs', '#A32D2D')+
     card('Period ends in 7 days', String(ending), 'call off or renew', '#7a5f1f')+
     card('Period needs review', String(review), 'not read, or failed checks', '#3A4478')+
-  '</div>' + _rrOlderHtml();   // RENTCUT1
+  '</div>' + _rrOlderHtml());   // RENTCUT1
 
-  var tabs = [['project','By Project'],['detail','Detail'],['vendor','Vendor Totals']];
+  var tabs = [['project','By Project'],['detail','Detail'],['vendor','Vendor Totals'],['scaffold','Scaffold']];   // SCAFF1
   if(hasFull('ap-invoices')) tabs.push(['notes','Layout Notes']);
   h += '<div role="tablist" style="display:flex;gap:4px;border-bottom:1px solid #ddd;margin-bottom:12px;flex-wrap:wrap">'+
     tabs.map(function(t){
@@ -61640,7 +61642,8 @@ function _rrRender(){
         (on?'border-bottom:2px solid var(--ac);color:var(--kmi);font-weight:600':'border-bottom:2px solid transparent;color:#555')+'">'+t[1]+'</button>';
     }).join('')+'</div>';
 
-  if(_rrTab==='detail') h += _rrDetailHtml();
+  if(_rrTab==='scaffold') h += _scHtml();   // SCAFF1
+  else if(_rrTab==='detail') h += _rrDetailHtml();
   else if(_rrTab==='project') h += _rrProjectHtml();
   else if(_rrTab==='vendor') h += _rrVendorHtml();
   else h += _rrNotesHtml();
@@ -62078,6 +62081,304 @@ function _rrExportLocal(){
   XLSX.utils.book_append_sheet(wb, wsD, 'Detail');
   XLSX.utils.book_append_sheet(wb, wsV, 'Vendor Totals');
   XLSX.writeFile(wb, 'KMI_Rental_Review_'+today+'.xlsx');
+}
+
+// ── Scaffold tab (SCAFF1) ───────────────────────────────────────────────
+// Checks Safway's weekly on-rent report against Safway's bills, contract by contract.
+// All the matching and the three flags are worked out in the database by
+// kmi_scaffold_review(); this part loads a report, shows the answer and saves the
+// office's corrections. Nothing is saved unless the lines add up to Safway's totals.
+var _scData = null, _scLoading = false, _scErr = '', _scOpen = {}, _scGone = false, _scOnly = false, _scRep = null, _scReading = false;
+var SC_PROMPT =
+  'This PDF is a scaffold rental company\'s "Site Inventory Report": every piece of scaffold that is out on rent to us, listed by contract. Copy it into JSON. Return STRICT JSON only, no markdown, no commentary, no code fences.\n\n' +
+  'Schema (null for anything you cannot read; never invent or work out a number):\n' +
+  '{\n' +
+  '  "reportDate": "YYYY-MM-DD, from \'Date:\' at the end of the filter line under the title; if it isn\'t there, from \'Date Printed\'",\n' +
+  '  "contracts": [\n' +
+  '    { "no": "Contract Number exactly as printed, keep leading zeros",\n' +
+  '      "name": "the job name printed beside the contract number",\n' +
+  '      "total": number printed on that contract\'s \'Contract Totals:\' line,\n' +
+  '      "lines": [ ["Material #", "Description", quantity], ... ] }\n' +
+  '  ],\n' +
+  '  "jobTotal": number printed on the \'Job Totals:\' line or null,\n' +
+  '  "customerTotal": number printed on the \'Customer Totals:\' or \'Report Totals:\' line or null\n' +
+  '}\n\n' +
+  'Rules:\n' +
+  '- Every material row goes in, in the printed order, one entry per printed row, even when the same material is printed twice.\n' +
+  '- A contract can run over onto the next page. It is still one contract: put all its rows together.\n' +
+  '- Copy the totals exactly as printed. Do not add anything up and do not correct a total that looks wrong.\n' +
+  '- Quantities are whole numbers without commas.';
+
+async function _scLoad(){
+  if(_scLoading) return;
+  _scLoading = true; _scErr = '';
+  try{
+    var r = await supabaseClient.rpc('kmi_scaffold_review');
+    if(r.error) throw r.error;
+    _scData = r.data;
+  }catch(e){ _scErr = e && e.message ? e.message : String(e); }
+  _scLoading = false;
+  if(_rrTab==='scaffold') _rrRender();
+}
+function _scCanEdit(){ return !!(_scData && _scData.can_edit && hasFull('rental-review')); }
+function _scN(n){ return Number(n||0).toLocaleString('en-US'); }
+function _scPl(n, one, many){ return _scN(n)+' '+(n===1?one:many); }
+function _scQ(s){ return _rrEsc(JSON.stringify(String(s))); }
+function _scTag(kind, text){
+  var c = { red:['#F8D7D3','#8a1f1f'], amber:['#FFF3D6','#6b4e00'], grey:['#ececec','#555'] }[kind];
+  return '<span style="display:inline-block;padding:2px 7px;border-radius:4px;background:'+c[0]+';color:'+c[1]+';font-weight:600;font-size:11.5px;margin:1px 4px 1px 0">'+text+'</span>';
+}
+function _scTags(x){
+  var h = '', late = _scData.late_days;
+  if(x.f1==='late') h += _scTag('red', x.thru ? ('No bill for '+x.days+' days') : ('Never billed, out '+x.days+(x.from_start?' days or more':' days')));
+  if(x.f1==='yes')  h += _scTag('amber', x.thru ? ('No bill for '+x.days+' days') : ('Never billed, out '+x.days+(x.from_start?' days or more':' days')));
+  if(x.f2==='yes')  h += _scTag('red', 'Billed after it went back');
+  if(x.f3==='yes')  h += _scTag('red', 'No payroll last week');
+  var why = [];
+  if(x.qty>0 && !x.job) why.push('pick its job first');
+  else if(x.f1==='unknown') why.push(x.unclear ? (_scPl(x.unclear,'newer bill has','newer bills have')+' no rental dates or no clear contract') : 'no dated bill, and it was already out on the first report');
+  if(x.f2==='unknown') why.push(!x.job && !x.bills.length ? 'pick its job first' : 'a bill around the return has no dates, no clear contract, or runs past the day it went back');
+  if(x.f3==='unknown' && x.job && !_scData.payroll_posted) why.push('last week\'s payroll isn\'t posted yet');
+  if(why.length) h += _scTag('grey', 'Can\'t tell')+'<span style="font-size:11.5px;color:#555">'+_rrEsc(why.join('; '))+'</span>';
+  return h || '<span style="color:#3B6D11;font-size:12px">No flags</span>';
+}
+function _scFlagged(x){ return x.f1==='late' || x.f1==='yes' || x.f2==='yes' || x.f3==='yes' || x.f1==='unknown' || x.f2==='unknown' || x.f3==='unknown'; }
+function _scJobText(no, name){ return no ? (_rrEsc(no)+' <span style="color:#555">'+_rrEsc(name||'')+'</span>') : '<span style="color:#A32D2D;font-weight:600">No job picked</span>'; }
+
+function _scHtml(){
+  if(_scErr) return '<div class="card"><div style="color:#A32D2D;font-size:12px">Could not load the scaffold review: '+_rrEsc(_scErr)+'</div><button class="btn btn-sm" style="margin-top:8px" onclick="_scErr=\'\';_rrRender()">Try again</button></div>';
+  if(!_scData){ setTimeout(_scLoad, 0); return '<div class="card"><div style="color:#888;font-size:12px">Loading\u2026</div></div>'; }
+  var d = _scData, edit = _scCanEdit(), reps = d.reports||[], cur = reps[0], prev = reps[1];
+  var out = d.rows.filter(function(x){ return x.qty>0; }), gone = d.rows.filter(function(x){ return !(x.qty>0); });
+  var btns = (edit ? '<input type="file" id="sc-file" accept=".pdf,application/pdf" style="display:none" onchange="_scPick(this)"><button class="btn btn-p" onclick="g(\'sc-file\').click()">Load Safway\'s weekly report</button>' : '')+
+    (reps.length ? '<button class="btn" onclick="_scReports()">Loaded reports</button>' : '');
+  if(!cur) return '<div class="card"><div style="font-size:13px;margin-bottom:10px">No Safway report is loaded yet.'+(edit?' Load the PDF that Safway emails each week, "List of Equipment on Rent".':'')+'</div><div style="display:flex;gap:8px;flex-wrap:wrap">'+btns+'</div></div>';
+  var diff = prev ? cur.pieces-prev.pieces : 0;
+  var h = '<div style="display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;justify-content:space-between;margin-bottom:12px"><div style="font-size:13px"><b>Safway\'s report of '+_rrFmtDate(cur.date)+':</b> '+_scPl(cur.pieces,'piece','pieces')+' out on '+_scPl(out.length,'contract','contracts')+
+    (prev ? (', '+(diff ? ((diff>0?'up ':'down ')+_scN(Math.abs(diff))) : 'no change')+' since '+_rrFmtDate(prev.date)) : '. It\'s the only report loaded, so there is no change to show yet')+'.</div><div style="display:flex;gap:8px;flex-wrap:wrap">'+btns+'</div></div>';
+  var age = Math.round((_rrDateObj(d.today)-_rrDateObj(cur.date))/86400000);
+  if(age>10) h += '<div style="background:#FFF3D6;border:1px solid #E8C66A;color:#6b4e00;border-radius:6px;padding:9px 12px;margin-bottom:12px;font-size:12.5px"><b>This report is '+age+' days old.</b> Pieces may have gone out or come back since. Load the newest one.</div>';
+  function n(f){ return d.rows.filter(f).length; }
+  function card(label, val, note, color){
+    return '<div class="card" style="margin:0;border-top:3px solid '+color+'"><div style="font-size:11px;color:#666;text-transform:uppercase;letter-spacing:.5px;margin-bottom:6px">'+label+'</div><div style="font-size:22px;font-weight:600;color:'+(val?color:'inherit')+'">'+val+'</div><div style="font-size:11px;color:#666;margin-top:2px">'+note+'</div></div>';
+  }
+  h += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:12px">'+
+    card('No bill, over '+d.late_days+' days', n(function(x){ return x.f1==='late'; }), 'a full period ended 30+ days ago', '#A32D2D')+
+    card('No bill, '+(d.limit_days+1)+' to '+d.late_days+' days', n(function(x){ return x.f1==='yes'; }), 'the next bill may still be on time', '#7a5f1f')+
+    card('Billed after return', n(function(x){ return x.f2==='yes'; }), 'bill starts after the pieces went back', '#A32D2D')+
+    card('Out with no payroll', n(function(x){ return x.f3==='yes'; }), 'week '+_rrFmtDate(d.week_start)+' \u2013 '+_rrFmtDate(d.week_end), '#A32D2D')+'</div>';
+  h += '<div style="font-size:12px;color:#555;margin-bottom:12px;line-height:1.5">Safway bills each contract after its 28 days are up, so most contracts pass '+d.limit_days+' days before their next bill comes. Past '+d.late_days+' days, a bill is usually missing or late. '+
+    '<b>Billed through</b> counts only bills in KMI.build that have rental dates, so it can look older than it is when a bill came in without them.</div>';
+  h += '<div style="display:flex;gap:16px;flex-wrap:wrap;font-size:12.5px;margin-bottom:8px"><label style="display:flex;gap:6px;align-items:center"><input type="checkbox" style="width:auto"'+(_scOnly?' checked':'')+' onchange="_scOnly=this.checked;_rrRender()"> Only contracts with a flag</label>'+
+    (gone.length?'<label style="display:flex;gap:6px;align-items:center"><input type="checkbox" style="width:auto"'+(_scGone?' checked':'')+' onchange="_scGone=this.checked;_rrRender()"> Show '+_scPl(gone.length,'contract that is','contracts that are')+' off rent</label>':'')+'</div>';
+  // a contract billed after it went back always shows, whatever the boxes say
+  var rows = out.concat(gone.filter(function(x){ return _scGone || x.f2==='yes'; })).filter(function(x){ return !_scOnly || _scFlagged(x); });
+  var th = 'padding:8px 9px';
+  h += '<div class="card" style="padding:0;overflow-x:auto"><table style="border-collapse:collapse;font-size:12px;width:100%;min-width:860px"><thead><tr style="background:var(--kmi);color:#fff;text-align:left"><th style="'+th+'">Job</th><th style="'+th+'">Safway site</th><th style="'+th+'">Contract</th><th style="'+th+';text-align:right">Pieces out</th><th style="'+th+';text-align:right">Change</th><th style="'+th+'">Billed through</th><th style="'+th+'">Flags</th><th style="'+th+'"></th></tr></thead><tbody>';
+  if(!rows.length) h += '<tr><td colspan="8" style="padding:14px 9px;color:#666">'+(_scOnly?'No contract has a flag.':'Nothing is out on this report.')+'</td></tr>';
+  rows.forEach(function(x){
+    var ch = x.qty>0 ? (prev ? (x.prev==null ? '<b>New</b>' : (x.qty===x.prev ? '<span style="color:#888">0</span>' : (x.qty>x.prev?'+':'\u2212')+_scN(Math.abs(x.qty-x.prev)))) : '') : '<span style="color:#555">Off rent by '+_rrFmtDate(x.gone_by)+'</span>';
+    var on = !!_scOpen[x.no];
+    h += '<tr style="border-top:1px solid #eee'+(x.qty>0?'':';background:#fafafa')+'"><td style="padding:7px 9px">'+_scJobText(x.job, x.job_name)+
+      (edit ? ' <button class="btn btn-sm" style="padding:1px 7px;font-size:11px;min-height:0" aria-label="'+(x.job?'Change':'Pick')+' the job for '+_rrEsc(x.site)+'" onclick="_scJob('+_scQ(x.no)+')">'+(x.job?'Change':'Pick job')+'</button>' : '')+
+      (!x.job && x.note ? '<div style="font-size:11px;color:#666;margin-top:2px">'+_rrEsc(x.note)+'</div>' : '')+'</td>'+
+      '<td style="padding:7px 9px">'+_rrEsc(x.site)+'</td><td style="padding:7px 9px;font-family:monospace">'+_rrEsc(x.no)+'</td>'+
+      '<td style="padding:7px 9px;text-align:right;font-weight:600">'+_scN(x.qty)+'</td><td style="padding:7px 9px;text-align:right">'+ch+'</td>'+
+      '<td style="padding:7px 9px">'+(x.thru ? _rrFmtDate(x.thru) : '<span style="color:#666">No dated bill<br>First seen '+_rrFmtDate(x.first_seen)+'</span>')+'</td>'+
+      '<td style="padding:7px 9px">'+_scTags(x)+'</td>'+
+      '<td style="padding:7px 9px"><button class="btn btn-sm" aria-expanded="'+on+'" aria-label="Details for '+_rrEsc(x.site)+'" onclick="_scToggle('+_scQ(x.no)+')">'+(on?'Hide':'Details')+'</button></td></tr>';
+    if(on) h += '<tr><td colspan="8" style="padding:0 9px 12px;background:#FBFBF9">'+_scDetail(x, edit)+'</td></tr>';
+  });
+  h += '</tbody></table></div>';
+  if(d.undecided.length) h += '<div class="card"><div style="font-size:14px;font-weight:600;margin-bottom:4px">Bills that could be for more than one contract</div><div style="font-size:12px;color:#555;margin-bottom:8px">The job has more than one Safway contract and the bill doesn\'t say which. A newer one left open makes the job\'s flags read Can\'t tell.</div>'+_scBills(d.undecided, edit, true)+'</div>';
+  if(d.other_bills.length) h += '<details class="card"><summary style="font-size:13px;cursor:pointer">'+_scPl(d.other_bills.length,'Safway bill','Safway bills')+' from the last 120 days not tied to this report</summary><div style="font-size:12px;color:#555;margin:8px 0">Their job has no contract on Safway\'s report, or the office marked them as not a rental bill. Swing stages are on a separate Safway account and aren\'t on the weekly report.</div>'+_scBills(d.other_bills, edit, true)+'</details>';
+  return h;
+}
+function _scToggle(no){ _scOpen[no] = !_scOpen[no]; _rrRender(); }
+
+function _scBills(list, edit, showJob){
+  if(!list.length) return '<div style="color:#666;font-size:12px">None in KMI.build.</div>';
+  return '<table style="border-collapse:collapse;font-size:12px;width:100%"><thead><tr style="text-align:left;color:#666">'+(showJob?'<th style="padding:4px 8px 4px 0">Job</th>':'')+'<th style="padding:4px 8px 4px 0">Bill</th><th style="padding:4px 8px 4px 0">Rental period</th><th style="padding:4px 8px 4px 0;text-align:right">Amount</th><th></th></tr></thead><tbody>'+
+    list.map(function(b){
+      return '<tr style="border-top:1px solid #eee">'+(showJob?'<td style="padding:5px 8px 5px 0">'+_rrEsc(b.job||'')+'</td>':'')+'<td style="padding:5px 8px 5px 0">'+_rrEsc(b.no)+(b.credit?' (credit)':'')+'</td>'+
+        '<td style="padding:5px 8px 5px 0">'+(b.e ? (_rrFmtDate(b.s)+' \u2013 '+_rrFmtDate(b.e)) : ('<span style="color:#7a5f1f">no rental dates</span>, bill of '+_rrFmtDate(b.d)))+'</td><td style="padding:5px 8px 5px 0;text-align:right">'+_rrMoney(b.total)+'</td>'+
+        '<td style="padding:5px 0;text-align:right;white-space:nowrap">'+(b.pdf?'<button class="btn btn-sm" aria-label="Open bill '+_rrEsc(b.no)+'" onclick="_rrOpenPdf('+_scQ(b.pdf)+')">PDF</button> ':'')+
+        (edit?'<button class="btn btn-sm" aria-label="'+(showJob?'Pick':'Change')+' the contract for bill '+_rrEsc(b.no)+'" onclick="_scBill('+_scQ(b.id)+')">'+(showJob?'Pick contract':'Move')+'</button>':'')+'</td></tr>';
+    }).join('')+'</tbody></table>';
+}
+function _scDetail(x, edit){
+  var h = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:18px;padding-top:10px">';
+  h += '<div><div style="font-weight:600;font-size:12.5px;margin-bottom:4px">Safway bills</div>'+_scBills(x.bills, edit, false)+
+    (x.job ? '<div style="font-size:12px;color:#555;margin-top:8px">Last payroll on '+_rrEsc(x.job)+': '+(x.last_pay ? 'week ending '+_rrFmtDate(x.last_pay) : 'none in the last year')+'.</div>' : '')+
+    '<div style="font-size:12px;color:#555;margin-top:8px">Pieces on each report: '+(x.history||[]).map(function(p){ return _rrFmtDate(p[0])+' <b>'+_scN(p[1])+'</b>'; }).join(', ')+'.</div></div>';
+  if(x.lines) h += '<div><div style="font-weight:600;font-size:12.5px;margin-bottom:4px">What\'s out</div><table style="border-collapse:collapse;font-size:12px;width:100%"><thead><tr style="text-align:left;color:#666"><th style="padding:4px 8px 4px 0">Material</th><th></th><th style="text-align:right;padding:4px 0">Out</th><th style="text-align:right;padding:4px 0 4px 8px">Change</th></tr></thead><tbody>'+
+    x.lines.map(function(l){ var c = l[2]-l[3], two = x.prev!=null; return '<tr style="border-top:1px solid #eee"><td style="padding:4px 8px 4px 0;font-family:monospace">'+_rrEsc(l[0])+'</td><td style="padding:4px 8px 4px 0">'+_rrEsc(l[1])+'</td><td style="padding:4px 0;text-align:right">'+_scN(l[2])+'</td><td style="padding:4px 0 4px 8px;text-align:right">'+(!two?'':(c===0?'<span style="color:#888">0</span>':'<b>'+(c>0?'+':'\u2212')+_scN(Math.abs(c))+'</b>'))+'</td></tr>'; }).join('')+'</tbody></table></div>';
+  return h+'</div>';
+}
+
+// ── the office's corrections ──
+async function _scCall(fn, args, done){
+  try{
+    var r = await supabaseClient.rpc(fn, args);
+    if(r.error) throw r.error;
+    closeModal(); _rrBanner('success', done); _scData = null; await _scLoad();
+  }catch(e){ var m = g('sc-msg'), t = _rrEsc(e && e.message ? e.message : String(e)); if(m) m.innerHTML = '<div style="color:#A32D2D;font-size:12.5px;margin-top:10px">'+t+'</div>'; else _rrBanner('error', t); }
+}
+// Jobs whose name shares a word with Safway's site name come first. It only suggests; a person picks.
+function _scSuggest(site){
+  function sq(s){ return String(s||'').toUpperCase().replace(/[^A-Z0-9]/g,''); }
+  var skip = { SCHOOL:1, MIDDLE:1, SAINT:1, BUILDING:1, CENTER:1, ADDITION:1, RENOVATION:1 }, words = String(site||'').toUpperCase().split(/[^A-Z0-9]+/).filter(function(w){ return w.length>=4 && !skip[w]; }), head = sq(site).slice(0,5);
+  return (db.projects||[]).filter(function(p){ var n = String(p.name||'').toUpperCase(), s = sq(n); return (head.length===5 && s.indexOf(head)>=0) || words.some(function(w){ return n.split(/[^A-Z0-9]+/).some(function(v){ return v===w || (w.length>=5 && v.indexOf(w)===0) || (v.length>=5 && w.indexOf(v)===0); }); }); });
+}
+function _scJob(no){
+  if(!requireFull('rental-review','pick a contract\'s job')) return;
+  var x = _scData.rows.find(function(r){ return r.no===no; }); if(!x) return;
+  var sug = _scSuggest(x.site), seen = {}, all = (db.projects||[]).filter(function(p){ return String(p.status||'active')!=='inactive' || String(p.number)===String(x.job); }).slice().sort(function(a,b){ return String(b.number).localeCompare(String(a.number)); });
+  function opt(p){ return '<option value="'+_rrEsc(p.number)+'"'+(String(p.number)===String(x.job||'')?' selected':'')+'>'+_rrEsc(p.number)+' '+_rrEsc(p.name)+'</option>'; }
+  sug.forEach(function(p){ seen[p.number]=1; });
+  showModal('<button class="xbtn" onclick="closeModal()" aria-label="Close">&#215;</button><div class="mt">Which job is this contract for?</div><div class="msb">Safway contract '+_rrEsc(x.no)+', '+_rrEsc(x.site)+', '+_scPl(x.qty,'piece','pieces')+' out. Safway\'s bills and last week\'s payroll are looked up under the job you pick.</div>'+
+    '<div class="fg"><div class="fgr full"><label for="sc-job">Job</label><select id="sc-job"><option value="">No job</option>'+(sug.length?'<optgroup label="Name looks close">'+sug.map(opt).join('')+'</optgroup>':'')+'<optgroup label="All jobs">'+all.filter(function(p){ return !seen[p.number]; }).map(opt).join('')+'</optgroup></select></div></div><div id="sc-msg" role="alert"></div>'+
+    '<div class="mf"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-p" onclick="_scSaveJob('+_scQ(no)+')">Save</button></div>');
+}
+function _scSaveJob(no){ var j = g('sc-job').value; return _scCall('kmi_scaffold_set_job', { p_contract:no, p_job:j||null }, 'Contract '+_rrEsc(no)+(j?' is on job '+_rrEsc(j):' has no job')+' now.'); }
+function _scFindBill(id){
+  var b = null; _scData.rows.forEach(function(x){ x.bills.forEach(function(y){ if(y.id===id) b = Object.assign({ cur:x.no }, y); }); });
+  return b || _scData.undecided.concat(_scData.other_bills).find(function(y){ return y.id===id; });
+}
+function _scBill(id){
+  if(!requireFull('rental-review','pick a bill\'s contract')) return;
+  var b = _scFindBill(id); if(!b) return;
+  var first = b.choices||[], rows = _scData.rows.slice().sort(function(a,c){ return (first.indexOf(c.no)>=0)-(first.indexOf(a.no)>=0); });
+  showModal('<button class="xbtn" onclick="closeModal()" aria-label="Close">&#215;</button><div class="mt">Which contract is bill '+_rrEsc(b.no)+' for?</div><div class="msb">The contract number is printed on Safway\'s bill. This only changes the scaffold review, not the invoice in AP.</div>'+
+    '<div class="fg"><div class="fgr full"><label for="sc-con">Contract</label><select id="sc-con"><option value="">Let KMI.build work it out</option>'+rows.map(function(x){ return '<option value="'+_rrEsc(x.no)+'"'+(x.no===b.cur?' selected':'')+'>'+_rrEsc(x.no)+' '+_rrEsc(x.site)+(x.job?' ('+_rrEsc(x.job)+')':'')+'</option>'; }).join('')+'<option value="none"'+(b.saved && !b.cur?' selected':'')+'>Not a rental bill (a sale or missing parts)</option></select></div></div><div id="sc-msg" role="alert"></div>'+
+    '<div class="mf"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-p" onclick="_scSaveBill('+_scQ(id)+')">Save</button></div>');
+}
+function _scSaveBill(id){ var b = _scFindBill(id), c = g('sc-con').value; return _scCall('kmi_scaffold_set_bill', { p_invoice:id, p_contract:c||null }, 'Bill '+_rrEsc(b.no)+' is updated.'); }
+function _scReports(){
+  var edit = _scCanEdit();
+  showModal('<button class="xbtn" onclick="closeModal()" aria-label="Close">&#215;</button><div class="mt">Loaded Safway reports</div><div class="msb">One per date. Loading the same report again changes nothing.</div><div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:12.5px;width:100%"><thead><tr style="text-align:left;color:#666"><th style="padding:5px 8px 5px 0">Report</th><th style="text-align:right;padding:5px 8px">Pieces</th><th style="text-align:right;padding:5px 8px">Contracts</th><th style="padding:5px 8px">Loaded by</th><th></th></tr></thead><tbody>'+
+    _scData.reports.map(function(r){ return '<tr style="border-top:1px solid #eee"><td style="padding:6px 8px 6px 0">'+_rrFmtDate(r.date)+'</td><td style="padding:6px 8px;text-align:right">'+_scN(r.pieces)+'</td><td style="padding:6px 8px;text-align:right">'+_scN(r.contracts)+'</td><td style="padding:6px 8px">'+_rrEsc(r.by||'')+(r.replaced_at?' (replaced)':'')+'</td><td style="text-align:right">'+(edit?'<button class="btn btn-sm" aria-label="Remove the report of '+_rrFmtDate(r.date)+'" onclick="_scRemove('+Number(r.id)+',\''+_rrFmtDate(r.date)+'\')">Remove</button>':'')+'</td></tr>'; }).join('')+'</tbody></table></div><div id="sc-msg" role="alert"></div><div class="mf"><button class="btn" onclick="closeModal()">Close</button></div>');
+}
+function _scRemove(id, d){ if(!requireFull('rental-review','remove a report')) return; if(!confirm('Remove Safway\'s report of '+d+'? You can load the PDF again later.')) return; return _scCall('kmi_scaffold_delete_report', { p_id:id }, 'The report of '+d+' is removed.'); }
+
+// ── loading a report ──
+function _scNum(v){ var s = String(v==null?'':v).replace(/,/g,'').trim(); return /^\d{1,7}$/.test(s) ? Number(s) : null; }
+function _scIso(us){ var m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(us||''); return m ? m[3]+'-'+m[1].padStart(2,'0')+'-'+m[2].padStart(2,'0') : ''; }
+// Text lines of the report, each [[x, text], ...] from left to right. Answers null when it isn't laid out like the report.
+function _scParse(rows){
+  var out = { reportDate:'', contracts:[], jobTotal:null, customerTotal:null }, c = null, title = false;
+  rows.forEach(function(cells){
+    var t = cells.map(function(x){ return x[1]; }).join(' ').replace(/\s+/g,' ').trim(), m;
+    if(!t) return;
+    if(/Site Inventory Report/i.test(t)){ title = true; return; }
+    if((m = /(?:^|[^a-z])Date:\s*(\d{1,2}\/\d{1,2}\/\d{4})/i.exec(t))){ out.reportDate = _scIso(m[1]); return; }
+    if((m = /Date Printed:?\s*(\d{1,2}\/\d{1,2}\/\d{4})/i.exec(t))){ if(!out.printed) out.printed = _scIso(m[1]); return; }
+    if((m = /Contract Number:\s*(\d{6,10})\s*(.*)$/i.exec(t))){
+      c = out.contracts.find(function(k){ return k.no===m[1]; });
+      if(!c){ c = { no:m[1], name:m[2].trim(), total:null, lines:[] }; out.contracts.push(c); }
+      return;
+    }
+    if((m = /^(Contract|Job|Customer|Report) Totals?:?\s*([\d,]+)\s*$/i.exec(t))){
+      var n = _scNum(m[2]), k = m[1].toLowerCase();
+      if(k==='contract'){ if(c) c.total = n; } else if(k==='job') out.jobTotal = n; else if(out.customerTotal===null) out.customerTotal = n;
+      return;
+    }
+    if(!c || c.total!==null) return;
+    var last = _scNum(cells[cells.length-1][1]), words = cells.slice(0,-1).map(function(x){ return x[1]; }).join(' ').replace(/\s+/g,' ').trim();
+    if(last===null){ m = /^(.*\S)\s+([\d,]+)$/.exec(t); if(!m) return; last = _scNum(m[2]); words = m[1]; }
+    m = /^(\S+)\s+(.+)$/.exec(words);
+    if(last!==null && m) c.lines.push([m[1], m[2], last]);
+  });
+  if(!out.reportDate) out.reportDate = out.printed||'';
+  return title && out.contracts.length ? out : null;
+}
+async function _scPdfText(buf){
+  var pdf = await window.pdfjsLib.getDocument({ data:buf }).promise, rows = [], chars = 0;
+  for(var i=1;i<=pdf.numPages;i++){
+    var page = await pdf.getPage(i), vp = page.getViewport({ scale:1 }), tc = await page.getTextContent(), by = [];
+    tc.items.forEach(function(it){
+      var s = String(it.str||''); if(!s.trim()) return; chars += s.trim().length;
+      var p = window.pdfjsLib.Util.transform(vp.transform, it.transform), r = by.find(function(q){ return Math.abs(q.y-p[5])<3; });
+      if(!r){ r = { y:p[5], c:[] }; by.push(r); } r.c.push([p[4], s.trim()]);
+    });
+    by.sort(function(a,b){ return a.y-b.y; }).forEach(function(r){ rows.push(r.c.sort(function(a,b){ return a[0]-b[0]; })); });
+  }
+  return { rows:rows, chars:chars };
+}
+async function _scAsk(b64){
+  var resp = await kmiAIFetch('scaffold-report', { body: JSON.stringify({ model:'claude-sonnet-5-5', max_tokens:16000, messages:[{ role:'user', content:[
+    { type:'document', source:{ type:'base64', media_type:'application/pdf', data:b64 } }, { type:'text', text:SC_PROMPT } ] }] }) });
+  if(!resp.ok) throw new Error('The reader answered with an error ('+resp.status+'). Try again in a minute.');
+  var data = await resp.json(), reply = '';
+  ((data && data.content)||[]).some(function(b){ if(b.type==='text' && b.text){ reply = b.text; return true; } return false; });
+  if(data && data.stop_reason==='max_tokens') throw new Error('The report is too long to read in one go.');
+  try{ return JSON.parse(String(reply).replace(/```json\s*/g,'').replace(/```\s*$/g,'').trim()); }catch(e){ throw new Error('The report could not be read. Try again, or check that it is Safway\'s on-rent report.'); }
+}
+// One shape for both ways of reading, with our own sums beside Safway's printed totals.
+function _scTidy(p, source, file){
+  var cs = (Array.isArray(p && p.contracts) ? p.contracts : []).map(function(c){
+    return { no:String((c&&c.no)||'').replace(/\D/g,''), name:String((c&&c.name)||'').replace(/\s+/g,' ').trim(), total:_scNum(c&&c.total), lines:(Array.isArray(c&&c.lines)?c.lines:[]).map(function(l){ l = Array.isArray(l)?l:[]; return [String(l[0]||'').trim(), String(l[1]||'').trim(), _scNum(l[2])]; }) };
+  });
+  cs.forEach(function(c){ c.sum = c.lines.reduce(function(a,l){ return a+(l[2]||0); },0); c.bad = c.total===null || c.total!==c.sum || !/^\d{6,10}$/.test(c.no) || c.lines.some(function(l){ return l[2]===null; }); });
+  var sum = cs.reduce(function(a,c){ return a+c.sum; },0), printed = _scNum(p&&p.jobTotal), cust = _scNum(p&&p.customerTotal); if(printed===null) printed = cust;
+  var dt = String((p&&p.reportDate)||'');
+  return { date:/^\d{4}-\d{2}-\d{2}$/.test(dt)?dt:'', contracts:cs, sum:sum, printed:printed, ok:cs.length>0 && !cs.some(function(c){ return c.bad; }) && printed===sum && (cust===null || cust===sum), source:source, file:file };
+}
+async function _scPick(inp){
+  var f = inp.files && inp.files[0]; inp.value = '';
+  if(!f || _scReading) return;
+  if(!requireFull('rental-review','load a scaffold report')) return;
+  if(!/\.pdf$/i.test(f.name)){ _rrBanner('error','That isn\'t a PDF. Load the PDF that Safway emails each week.'); return; }
+  if(f.size > 15*1024*1024){ _rrBanner('error','That PDF is over 15 MB, too big to read here.'); return; }
+  _scReading = true; _rrBanner('info','Reading '+_rrEsc(f.name)+'\u2026 This can take a minute or two. Stay on this page.');
+  try{
+    var buf = await f.arrayBuffer(), rep = null;
+    try{ var t = await _scPdfText(new Uint8Array(buf.slice(0))); if(t.chars>200){ var p = _scParse(t.rows); if(p) rep = _scTidy(p,'text',f.name); } }catch(e){ console.warn('scaffold text read', e); }
+    if(!rep || !rep.ok){   // most weeks the PDF holds pictures of the text, so the AI reads it
+      var bytes = new Uint8Array(buf), bin = ''; for(var i=0;i<bytes.length;i+=32768) bin += String.fromCharCode.apply(null, bytes.subarray(i,i+32768));
+      var a = _scTidy(await _scAsk(btoa(bin)),'ai',f.name); if(!rep || a.ok) rep = a;
+    }
+    _rrBanner(); _scCheck(rep);
+  }catch(e){ _rrBanner('error','Could not read the report: '+_rrEsc(e && e.message ? e.message : String(e))); }
+  _scReading = false;
+}
+function _scCheck(rep){
+  _scRep = rep;
+  if(!rep.contracts.length){ _rrBanner('error','No scaffold contracts were found in '+_rrEsc(rep.file)+'. Is it Safway\'s "List of Equipment on Rent"?'); return; }
+  var was = {}; ((_scData&&_scData.rows)||[]).forEach(function(x){ if(x.qty>0) was[x.no] = x; });
+  var here = {}; rep.contracts.forEach(function(c){ here[c.no]=1; });
+  var lost = Object.keys(was).filter(function(k){ return !here[k]; }), cur = _scData && _scData.reports[0], fm = /(?:^|\D)(\d{1,2})[._\- ](\d{1,2})[._\- ](\d{4})(?:\D|$)/.exec(rep.file), fd = fm ? _scIso(fm[1]+'/'+fm[2]+'/'+fm[3]) : '';
+  var warn = [];
+  if(!rep.ok) warn.push('<b>The lines don\'t add up to Safway\'s printed totals, so this can\'t be saved.</b> '+(rep.contracts.some(function(c){ return c.bad; })?'The contracts marked in red are off.':'The report says '+(rep.printed===null?'no total':_scN(rep.printed))+' and the lines add up to '+_scN(rep.sum)+'.')+' Load the PDF again; if it happens twice, tell Mike.');
+  if(rep.date && fd && fd!==rep.date) warn.push('The file name says '+_rrFmtDate(fd)+' and the report says '+_rrFmtDate(rep.date)+'. Check the date below.');
+  if(cur && Object.keys(was).length && lost.length > Object.keys(was).length/2) warn.push('More than half of the contracts on the '+_rrFmtDate(cur.date)+' report aren\'t on this one. Check that it\'s the full report for all jobs.');
+  showModal('<button class="xbtn" onclick="closeModal()" aria-label="Close">&#215;</button><div class="mt">Check the report, then save it</div><div class="msb">'+_rrEsc(rep.file)+': '+_scPl(rep.sum,'piece','pieces')+' on '+_scPl(rep.contracts.length,'contract','contracts')+(rep.ok?', the same as Safway\'s own totals.':'.')+'</div>'+
+    warn.map(function(w){ return '<div style="background:#FFF3D6;border:1px solid #E8C66A;color:#6b4e00;border-radius:6px;padding:9px 12px;margin-bottom:10px;font-size:12.5px">'+w+'</div>'; }).join('')+
+    '<div class="fg"><div class="fgr"><label for="sc-date">Report date</label><input type="date" id="sc-date" value="'+_rrEsc(rep.date)+'"></div></div>'+
+    '<div style="overflow:auto;max-height:46vh;margin-top:12px"><table style="border-collapse:collapse;font-size:12.5px;width:100%"><thead><tr style="text-align:left;color:#666"><th style="padding:5px 8px 5px 0">Contract</th><th style="padding:5px 8px">Site</th><th style="padding:5px 8px;text-align:right">Pieces</th><th style="padding:5px 8px;text-align:right">Safway\'s total</th><th style="padding:5px 0 5px 8px">Last report</th></tr></thead><tbody>'+
+    rep.contracts.map(function(c){ var w = was[c.no]; return '<tr style="border-top:1px solid #eee'+(c.bad?';background:#fdeceb;color:#A32D2D':'')+'"><td style="padding:5px 8px 5px 0;font-family:monospace">'+_rrEsc(c.no)+'</td><td style="padding:5px 8px">'+_rrEsc(c.name)+'</td><td style="padding:5px 8px;text-align:right">'+_scN(c.sum)+'</td><td style="padding:5px 8px;text-align:right">'+(c.total===null?'missing':_scN(c.total))+'</td><td style="padding:5px 0 5px 8px">'+(w?_scN(w.qty):'new')+'</td></tr>'; }).join('')+
+    lost.map(function(k){ return '<tr style="border-top:1px solid #eee;color:#666"><td style="padding:5px 8px 5px 0;font-family:monospace">'+_rrEsc(k)+'</td><td style="padding:5px 8px">'+_rrEsc(was[k].site)+'</td><td style="padding:5px 8px;text-align:right">0</td><td></td><td style="padding:5px 0 5px 8px">'+_scN(was[k].qty)+', not on this one</td></tr>'; }).join('')+
+    '</tbody></table></div><div id="sc-msg" role="alert"></div><div class="mf"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-p" id="sc-save"'+(rep.ok?'':' disabled')+' onclick="_scSave(false)">Save report</button></div>');
+}
+async function _scSave(replace){
+  var rep = _scRep, dt = g('sc-date') ? g('sc-date').value : '', msg = g('sc-msg'), b = g('sc-save');
+  if(!rep || !rep.ok) return;
+  if(!dt){ msg.innerHTML = '<div style="color:#A32D2D;font-size:12.5px;margin-top:10px">Put in the report date.</div>'; return; }
+  if(b) b.disabled = true;
+  try{
+    var lines = []; rep.contracts.forEach(function(c){ c.lines.forEach(function(l){ lines.push([c.no, l[0], l[1], l[2]]); }); });
+    var r = await supabaseClient.rpc('kmi_scaffold_save_report', { p_report:{ vendor:'safway', date:dt, printed_total:rep.printed, file:rep.file, source:rep.source, contracts:rep.contracts.map(function(c){ return [c.no, c.name, c.total]; }), lines:lines }, p_replace:!!replace });
+    if(r.error) throw r.error;
+    var d = r.data||{};
+    if(d.result==='exists'){
+      if(b) b.disabled = false;
+      if(confirm('A different report for '+_rrFmtDate(dt)+' is already loaded, with '+_scN(d.pieces)+' pieces. This one has '+_scN(d.new_pieces)+'. Replace it?')) return _scSave(true);
+      return;
+    }
+    closeModal(); _scRep = null;
+    _rrBanner('success', d.result==='same' ? ('The report of '+_rrFmtDate(dt)+' was already loaded, so nothing changed.') : ('The report of '+_rrFmtDate(dt)+' is '+(d.replaced?'replaced':'saved')+': '+_scPl(d.pieces,'piece','pieces')+'.'+(d.new_contracts?' '+_scPl(d.new_contracts,'new contract needs','new contracts need')+' a job.':'')));
+    _scData = null; await _scLoad();
+  }catch(e){ if(b) b.disabled = false; msg.innerHTML = '<div style="color:#A32D2D;font-size:12.5px;margin-top:10px">'+_rrEsc(e && e.message ? e.message : String(e))+'</div>'; }
 }
 
 async function renderApChecks(){
@@ -72779,7 +73080,7 @@ function _gcVarianceHtml() {
       'No tasks are linked to a GC activity yet.</td></tr>') + '</tbody></table></div>';
 }
 
-var KMI_BUILD = '2027-01-01-RENTCUT1';   // RENTCUT1: Rental Review shows the latest invoice per rental, was 2027-01-01-ALLOW1
+var KMI_BUILD = '2027-01-01-SCAFF1';   // SCAFF1: Scaffold tab in Rental Review, was 2027-01-01-RENTCUT1
 
 var _kmiSessionId = (function(){
   try {
